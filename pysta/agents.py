@@ -10,6 +10,28 @@ from collections.abc import Mapping
 from pathlib import Path
 from pysta.embedding.mpfc_embedding import load_embedding
 
+
+RECURRENT_MODES = (
+    "legacy",
+    "persistent_geodesic",
+    "persistent_geodesic_floored",
+    "persistent_geodesic_lowrank_global",
+    "persistent_geodesic_lowrank_global_normalized",
+)
+PERSISTENT_RECURRENT_MODES = RECURRENT_MODES[1:]
+BRANCH_NORMALIZED_RECURRENT_MODE = (
+    "persistent_geodesic_lowrank_global_normalized"
+)
+LOWRANK_GLOBAL_RECURRENT_MODES = (
+    "persistent_geodesic_lowrank_global",
+    BRANCH_NORMALIZED_RECURRENT_MODE,
+)
+SPATIAL_TAU_MODES = ("uniform", "forward", "reversed")
+SPATIAL_TAU_MIN_FACTOR = 0.6
+SPATIAL_TAU_MAX_FACTOR = 1.4
+
+_LOWRANK_RECURRENT_SEED_OFFSET = 0x4C4F5752414E4B
+
 #%% base agent
 class BaseAgent(nn.Module):
     classname = "BaseAgent"
@@ -808,6 +830,12 @@ class LineEmbeddedRNN(VanillaRNN):
         line_decay=0.12,
         line_init_scale=1.5,
         use_local_init=True,
+        recurrent_mode="legacy",
+        recurrent_kernel_floor=0.0,
+        recurrent_global_rank=0,
+        recurrent_global_alpha=0.0,
+        recurrent_global_local_rms_ratio=0.0,
+        spatial_tau_mode="uniform",
         localize_loc_input=False,
         localize_rew_input=False,
         localize_wall_input=False,
@@ -820,6 +848,119 @@ class LineEmbeddedRNN(VanillaRNN):
         self.line_decay = line_decay
         self.line_init_scale = line_init_scale
         self.use_local_init = use_local_init
+        self.recurrent_mode = str(recurrent_mode)
+        self.recurrent_kernel_floor = float(recurrent_kernel_floor)
+        self.recurrent_global_rank = recurrent_global_rank
+        self.recurrent_global_alpha = float(recurrent_global_alpha)
+        self.recurrent_global_local_rms_ratio = float(
+            recurrent_global_local_rms_ratio
+        )
+        self.spatial_tau_mode = str(spatial_tau_mode)
+
+        if self.recurrent_mode not in RECURRENT_MODES:
+            raise ValueError(
+                f"recurrent_mode must be one of {list(RECURRENT_MODES)}, "
+                f"got {self.recurrent_mode!r}"
+            )
+        if self.spatial_tau_mode not in SPATIAL_TAU_MODES:
+            raise ValueError(
+                f"spatial_tau_mode must be one of {list(SPATIAL_TAU_MODES)}, "
+                f"got {self.spatial_tau_mode!r}"
+            )
+        if (
+            not np.isfinite(self.recurrent_kernel_floor)
+            or not 0.0 <= self.recurrent_kernel_floor < 1.0
+        ):
+            raise ValueError(
+                "recurrent_kernel_floor must be finite and in [0, 1), "
+                f"got {self.recurrent_kernel_floor!r}"
+            )
+        if (
+            self.recurrent_mode != "persistent_geodesic_floored"
+            and self.recurrent_kernel_floor != 0.0
+        ):
+            raise ValueError(
+                "recurrent_kernel_floor is only used by "
+                "persistent_geodesic_floored recurrence"
+            )
+        is_integer_rank = (
+            isinstance(self.recurrent_global_rank, (int, np.integer))
+            and not isinstance(self.recurrent_global_rank, (bool, np.bool_))
+        )
+        if not is_integer_rank:
+            raise ValueError(
+                "recurrent_global_rank must be an integer, "
+                f"got {self.recurrent_global_rank!r}"
+            )
+        self.recurrent_global_rank = int(self.recurrent_global_rank)
+        if not np.isfinite(self.recurrent_global_alpha):
+            raise ValueError(
+                "recurrent_global_alpha must be finite, "
+                f"got {self.recurrent_global_alpha!r}"
+            )
+        if self.recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
+            if not 1 <= self.recurrent_global_rank <= int(Nrec):
+                raise ValueError(
+                    f"{self.recurrent_mode} recurrence requires "
+                    f"recurrent_global_rank in [1, Nrec], got "
+                    f"{self.recurrent_global_rank!r} for Nrec={Nrec}"
+                )
+            if not 0.0 < self.recurrent_global_alpha < 1.0:
+                raise ValueError(
+                    f"{self.recurrent_mode} recurrence requires "
+                    "recurrent_global_alpha in (0, 1), got "
+                    f"{self.recurrent_global_alpha!r}"
+                )
+            if not np.isfinite(self.line_decay) or self.line_decay <= 0.0:
+                raise ValueError(
+                    f"{self.recurrent_mode} recurrence requires a "
+                    f"positive, finite line_decay, got {self.line_decay!r}"
+                )
+            if not np.isfinite(self.line_init_scale) or self.line_init_scale <= 0.0:
+                raise ValueError(
+                    f"{self.recurrent_mode} recurrence requires a "
+                    "positive, finite line_init_scale, got "
+                    f"{self.line_init_scale!r}"
+                )
+            if self.recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+                if (
+                    not np.isfinite(self.recurrent_global_local_rms_ratio)
+                    or self.recurrent_global_local_rms_ratio <= 0.0
+                ):
+                    raise ValueError(
+                        f"{BRANCH_NORMALIZED_RECURRENT_MODE} recurrence requires "
+                        "a positive, finite recurrent_global_local_rms_ratio, "
+                        f"got {self.recurrent_global_local_rms_ratio!r}"
+                    )
+            elif self.recurrent_global_local_rms_ratio != 0.0:
+                raise ValueError(
+                    "recurrent_global_local_rms_ratio is only used by "
+                    f"{BRANCH_NORMALIZED_RECURRENT_MODE} recurrence"
+                )
+        elif (
+            self.recurrent_global_rank != 0
+            or self.recurrent_global_alpha != 0.0
+            or self.recurrent_global_local_rms_ratio != 0.0
+        ):
+            raise ValueError(
+                "recurrent_global_rank, recurrent_global_alpha, and "
+                "recurrent_global_local_rms_ratio are only used by the "
+                "persistent-geodesic low-rank global recurrence modes"
+            )
+        if self.recurrent_mode in PERSISTENT_RECURRENT_MODES and not self.use_local_init:
+            raise ValueError(
+                f"{self.recurrent_mode} recurrence requires use_local_init=True: "
+                "the fixed kernel localizes the effective recurrent matrix, "
+                "while the learned latent Vrec itself remains unlocalized."
+            )
+        if (
+            self.recurrent_mode == "persistent_geodesic_floored"
+            and (not np.isfinite(self.line_decay) or self.line_decay <= 0.0)
+        ):
+            raise ValueError(
+                "persistent_geodesic_floored recurrence requires a positive, "
+                f"finite line_decay, got {self.line_decay!r}"
+            )
 
         # local input/ output options
         self.localize_loc_input = localize_loc_input
@@ -847,15 +988,391 @@ class LineEmbeddedRNN(VanillaRNN):
         # append line-embedding + local I/O details
         nonlin_str = "nonlinout" if self.nonlin_output else "linout"
         basename = super(VanillaRNN, self).name
+        recurrence_str = self._recurrent_name_suffix()
+        spatial_tau_str = self._spatial_tau_name_suffix()
         return (
             f"{basename}/N{self.Nrec}_{nonlin_str}"
             f"_line_ld{self.line_decay}_dr{self.dist_reg}"
+            f"{recurrence_str}"
+            f"{spatial_tau_str}"
             f"_lfrac{self.local_fraction}"
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
             f"_wall{int(self.localize_wall_input)}"
             f"_ro{self.readout_mode}"
         )
+
+    def _recurrent_name_suffix(self):
+        """Identify opt-in recurrence modes without changing legacy names."""
+
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode == "legacy":
+            return ""
+        suffix = f"_rec{recurrent_mode}"
+        if recurrent_mode == "persistent_geodesic_floored":
+            floor = getattr(self, "recurrent_kernel_floor", 0.0)
+            suffix += f"_rkf{floor}"
+        elif recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
+            rank = getattr(self, "recurrent_global_rank", 0)
+            alpha = getattr(self, "recurrent_global_alpha", 0.0)
+            suffix += f"_rgr{rank}_rga{alpha}"
+            if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+                ratio = getattr(self, "recurrent_global_local_rms_ratio", 0.0)
+                suffix += f"_rglr{ratio}"
+        return suffix
+
+    def _spatial_tau_name_suffix(self):
+        """Identify the opt-in tau gradient without changing legacy names."""
+
+        mode = getattr(self, "spatial_tau_mode", "uniform")
+        return "" if mode == "uniform" else f"_stau{mode}"
+
+    def _initialise_spatial_tau_profile(self):
+        """Create the fixed per-unit tau profile for the cortical experiment.
+
+        Units are ordered by their mean normalized geodesic distance to every
+        unit in the fixed anatomical Area-25-facing seed.  Ranking (rather
+        than linearly rescaling the skewed distance values) fixes the marginal
+        tau distribution across embeddings and makes the reversed condition
+        an exact polarity control.
+        """
+
+        mode = getattr(self, "spatial_tau_mode", "uniform")
+        if mode == "uniform":
+            return
+        if not hasattr(self, "anatomical_anchor_unit_indices"):
+            raise ValueError(
+                "spatial_tau_mode forward/reversed requires a cortical "
+                "embedding with fixed anatomical anchor_unit_indices.npy"
+            )
+        if self.Nrec < 2:
+            raise ValueError("spatial_tau_mode requires at least two units")
+        if not np.isfinite(self.tau) or self.tau <= 0.0:
+            raise ValueError(
+                "spatial_tau_mode requires a positive, finite scalar tau, "
+                f"got {self.tau!r}"
+            )
+
+        anchor_units = torch.as_tensor(
+            self.anatomical_anchor_unit_indices,
+            dtype=torch.long,
+            device=self.distance_matrix.device,
+        )
+        if anchor_units.numel() == 0:
+            raise ValueError("The anatomical Area-25 anchor seed is empty")
+        anchor_distance = self.distance_matrix[:, anchor_units].mean(dim=1)
+        distance_order = torch.argsort(anchor_distance, stable=True)
+
+        ordered_tau = torch.linspace(
+            SPATIAL_TAU_MIN_FACTOR * float(self.tau),
+            SPATIAL_TAU_MAX_FACTOR * float(self.tau),
+            steps=self.Nrec,
+            dtype=self.distance_matrix.dtype,
+            device=self.distance_matrix.device,
+        )
+        if mode == "reversed":
+            ordered_tau = ordered_tau.flip(0)
+
+        tau_per_unit = torch.empty_like(ordered_tau)
+        tau_per_unit[distance_order] = ordered_tau
+        if not torch.isclose(
+            tau_per_unit.mean(),
+            torch.as_tensor(
+                self.tau,
+                dtype=tau_per_unit.dtype,
+                device=tau_per_unit.device,
+            ),
+            rtol=0.0,
+            atol=8.0 * torch.finfo(tau_per_unit.dtype).eps,
+        ):
+            raise RuntimeError("Spatial tau profile does not preserve mean tau")
+        self.register_buffer("tau_per_unit", tau_per_unit.detach().clone())
+
+    def _initialise_recurrent_weights(self, locality):
+        """Create the legacy weight or the persistent-kernel latent weight.
+
+        The random draw deliberately precedes the mode branch.  Under a matched
+        seed, ``persistent_geodesic`` therefore starts with an effective matrix
+        exactly equal to the legacy locally initialized matrix. Persistent
+        modes avoid a second application of their kernel to the learned latent
+        ``Vrec``.
+        """
+
+        raw_recurrent = (
+            self.line_init_scale
+            * torch.randn(self.Nrec, self.Nrec)
+            / np.sqrt(self.Nrec)
+        )
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode == "legacy":
+            Wrec = raw_recurrent
+            if self.use_local_init:
+                Wrec = Wrec * locality
+            self.Wrec = nn.Parameter(Wrec, requires_grad=True)
+            return
+
+        if recurrent_mode not in PERSISTENT_RECURRENT_MODES:
+            raise ValueError(f"Unknown recurrent_mode: {recurrent_mode!r}")
+
+        if recurrent_mode == "persistent_geodesic":
+            # Keep the established persistent mode numerically unchanged.
+            recurrent_kernel = locality.detach().clone()
+            kernel_rms_scale = 1.0
+        elif recurrent_mode == "persistent_geodesic_floored":
+            alpha = getattr(self, "recurrent_kernel_floor", 0.0)
+            if alpha == 0.0:
+                # Preserve exact equality with the pure persistent kernel at
+                # the boundary, without reduction-order rounding differences.
+                recurrent_kernel = locality.detach().clone()
+                kernel_rms_scale = 1.0
+            else:
+                mixed_kernel = (1.0 - alpha) * locality + alpha
+                rms_scale = torch.sqrt(
+                    locality.square().mean() / mixed_kernel.square().mean()
+                )
+                recurrent_kernel = (rms_scale * mixed_kernel).detach().clone()
+                kernel_rms_scale = float(rms_scale.detach().cpu())
+        elif recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
+            recurrent_kernel = locality.detach().clone()
+            kernel_rms_scale = 1.0
+        else:  # pragma: no cover - guarded by constructor validation
+            raise ValueError(f"Unknown recurrent_mode: {recurrent_mode!r}")
+
+        self.recurrent_kernel_rms_scale = kernel_rms_scale
+        self.register_buffer("recurrent_kernel", recurrent_kernel)
+        self.Vrec = nn.Parameter(raw_recurrent, requires_grad=True)
+
+        if recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
+            self._initialise_lowrank_global_branch(locality, raw_recurrent)
+        if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+            self._initialise_branch_normalization()
+
+    @staticmethod
+    def _matrix_rms(matrix):
+        return matrix.square().mean().sqrt()
+
+    def _initialise_lowrank_global_branch(self, locality, raw_recurrent):
+        """Initialize a separately measurable persistent local/global split.
+
+        The reference is the same-seed floored-kernel model at
+        ``recurrent_kernel_floor == recurrent_global_alpha``.  The low-rank
+        global branch is matched to that reference's realized dense floor RMS,
+        and the local gain is then solved so the combined effective matrix has
+        the reference's realized total RMS.  The independent factor draw uses a
+        dedicated generator, so adding this branch cannot shift Win/readout or
+        the subsequent training RNG stream.
+        """
+
+        alpha = self.recurrent_global_alpha
+        mixed_kernel = (1.0 - alpha) * locality + alpha
+        reference_scale = torch.sqrt(
+            locality.square().mean() / mixed_kernel.square().mean()
+        )
+        reference_total = reference_scale * mixed_kernel * raw_recurrent
+        reference_global = reference_scale * alpha * raw_recurrent
+
+        # Derive a deterministic namespace-separated seed without consuming the
+        # process-wide RNG used by the shared model initialization and training.
+        max_seed = (1 << 63) - 1
+        factor_seed = int(
+            (int(torch.initial_seed()) + _LOWRANK_RECURRENT_SEED_OFFSET) % max_seed
+        )
+        factor_generator = torch.Generator(device="cpu")
+        factor_generator.manual_seed(factor_seed)
+        rank = self.recurrent_global_rank
+        left_raw = torch.randn(
+            self.Nrec,
+            rank,
+            generator=factor_generator,
+            dtype=raw_recurrent.dtype,
+        )
+        right_raw = torch.randn(
+            self.Nrec,
+            rank,
+            generator=factor_generator,
+            dtype=raw_recurrent.dtype,
+        )
+        # Orthonormal columns fix the initial A/B scale gauge and give every
+        # global mode equal initial singular strength before the fixed gain.
+        left = torch.linalg.qr(left_raw, mode="reduced").Q
+        right = torch.linalg.qr(right_raw, mode="reduced").Q
+        raw_global = left @ right.T
+
+        # Moment calculations in float64 make the two RMS constraints stable;
+        # the resulting fixed gains are stored in the model's working dtype.
+        local64 = (locality * raw_recurrent).to(dtype=torch.float64)
+        raw_global64 = raw_global.to(dtype=torch.float64)
+        target_total_rms64 = self._matrix_rms(
+            reference_total.to(dtype=torch.float64)
+        )
+        target_global_rms64 = self._matrix_rms(
+            reference_global.to(dtype=torch.float64)
+        )
+        raw_global_rms64 = self._matrix_rms(raw_global64)
+        if not torch.isfinite(raw_global_rms64) or raw_global_rms64 <= 0:
+            raise RuntimeError("Degenerate low-rank recurrent initialization.")
+        global_scale64 = target_global_rms64 / raw_global_rms64
+        global64 = global_scale64 * raw_global64
+
+        local_square = local64.square().mean()
+        global_square = global64.square().mean()
+        cross = (local64 * global64).mean()
+        discriminant = cross.square() + local_square * (
+            target_total_rms64.square() - global_square
+        )
+        if (
+            not torch.isfinite(local_square)
+            or local_square <= 0
+            or not torch.isfinite(discriminant)
+            or discriminant < 0
+        ):
+            raise RuntimeError("Invalid low-rank recurrent RMS-matching solution.")
+        local_scale64 = (-cross + torch.sqrt(discriminant)) / local_square
+        if not torch.isfinite(local_scale64) or local_scale64 <= 0:
+            raise RuntimeError("Low-rank recurrent local gain must be positive.")
+
+        scalar_options = {
+            "dtype": raw_recurrent.dtype,
+            "device": raw_recurrent.device,
+        }
+        self.recurrent_global_factor_seed = factor_seed
+        self.register_buffer(
+            "recurrent_local_scale", local_scale64.to(**scalar_options)
+        )
+        self.register_buffer(
+            "recurrent_global_scale", global_scale64.to(**scalar_options)
+        )
+        self.register_buffer(
+            "recurrent_target_global_rms",
+            target_global_rms64.to(**scalar_options),
+        )
+        self.register_buffer(
+            "recurrent_target_total_rms",
+            target_total_rms64.to(**scalar_options),
+        )
+        self.Vrec_global_left = nn.Parameter(left, requires_grad=True)
+        self.Vrec_global_right = nn.Parameter(right, requires_grad=True)
+
+    def _initialise_branch_normalization(self):
+        """Match initial total RMS while fixing the branch RMS ratio.
+
+        The local and global directions and the reference total RMS are reused
+        from ``persistent_geodesic_lowrank_global``.  Only the branch-amplitude
+        parameterization changes: both branches are RMS-normalized throughout
+        learning and multiplied by one shared learned gain.
+        """
+
+        local = self._unnormalized_local_recurrent_weight()
+        global_ = self._unnormalized_global_recurrent_weight()
+        local_unit = self._unit_rms_matrix(local)
+        global_unit = self._unit_rms_matrix(global_)
+        ratio = self.recurrent_global_local_rms_ratio
+
+        # Match the realized old two-branch total RMS under the same seed. This
+        # leaves the requested 0.49 ratio as the only (sub-percent) difference
+        # from that initialization and avoids matching only in expectation.
+        reference_total_rms = self._matrix_rms(local + global_).detach()
+        normalized_sum_rms = self._matrix_rms(
+            local_unit + ratio * global_unit
+        ).detach()
+        initial_gain = reference_total_rms / normalized_sum_rms
+
+        self.register_buffer(
+            "recurrent_branch_normalized_reference_total_rms",
+            reference_total_rms.clone(),
+        )
+        self.register_buffer(
+            "recurrent_shared_gain_initial",
+            initial_gain.detach().clone(),
+        )
+        self.recurrent_shared_gain = nn.Parameter(
+            initial_gain.detach().clone(), requires_grad=True
+        )
+
+    @classmethod
+    def _unit_rms_matrix(cls, matrix):
+        """Return a differentiably unit-RMS matrix without changing direction."""
+
+        rms = cls._matrix_rms(matrix)
+        # Normal training starts far above this floor. The clamp prevents an
+        # accidental zero latent matrix from producing NaNs while retaining
+        # exact normalization for every nondegenerate branch.
+        return matrix / rms.clamp_min(torch.finfo(matrix.dtype).tiny)
+
+    def _unnormalized_local_recurrent_weight(self):
+        return self.recurrent_local_scale * (
+            self.recurrent_kernel * self.Vrec
+        )
+
+    def _unnormalized_global_recurrent_weight(self):
+        return self.recurrent_global_scale * (
+            self.Vrec_global_left @ self.Vrec_global_right.T
+        )
+
+    def local_recurrent_weight(self):
+        """Return the new mode's persistently geodesic local contribution."""
+
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode not in LOWRANK_GLOBAL_RECURRENT_MODES:
+            raise RuntimeError(
+                "Separate recurrent branches exist only in "
+                "persistent-geodesic low-rank global modes."
+            )
+        local = self._unnormalized_local_recurrent_weight()
+        if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+            return self.recurrent_shared_gain * self._unit_rms_matrix(local)
+        return local
+
+    def global_recurrent_weight(self):
+        """Return the new mode's learned unmasked low-rank contribution."""
+
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode not in LOWRANK_GLOBAL_RECURRENT_MODES:
+            raise RuntimeError(
+                "Separate recurrent branches exist only in "
+                "persistent-geodesic low-rank global modes."
+            )
+        global_ = self._unnormalized_global_recurrent_weight()
+        if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+            return (
+                self.recurrent_shared_gain
+                * self.recurrent_global_local_rms_ratio
+                * self._unit_rms_matrix(global_)
+            )
+        return global_
+
+    def effective_recurrent_weight(self):
+        """Return the matrix actually used by every recurrent update."""
+
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode == "legacy":
+            return self.Wrec
+        if recurrent_mode in {
+            "persistent_geodesic",
+            "persistent_geodesic_floored",
+        }:
+            return self.recurrent_kernel * self.Vrec
+        if recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
+            return self.local_recurrent_weight() + self.global_recurrent_weight()
+        raise ValueError(f"Unknown recurrent_mode: {recurrent_mode!r}")
+
+    @property
+    def Wrec_effective(self):
+        """Diagnostic alias for the current effective recurrent matrix."""
+
+        return self.effective_recurrent_weight()
+
+    @property
+    def Wrec_local_effective(self):
+        """Diagnostic alias for the structured branch in the two-branch mode."""
+
+        return self.local_recurrent_weight()
+
+    @property
+    def Wrec_global_effective(self):
+        """Diagnostic alias for the global branch in the two-branch mode."""
+
+        return self.global_recurrent_weight()
 
     # helper: how many units belong to the local band
     def _local_band_size(self):
@@ -1045,19 +1562,16 @@ class LineEmbeddedRNN(VanillaRNN):
 
         self.register_buffer("readout_unit_mask", readout_mask)
 
+        # Line embeddings have no anatomical Area-25 seed. This is a no-op for
+        # the legacy uniform mode and gives a clear error for accidental use.
+        self._initialise_spatial_tau_profile()
+
         # nearby units connect more strongly at init
         locality = torch.exp(-self.distance_matrix / self.line_decay)
 
-        # signed random recurrent weights, modulated by locality
-        Wrec = (
-            self.line_init_scale
-            * torch.randn(self.Nrec, self.Nrec)
-            / np.sqrt(self.Nrec)
-        )
-        if self.use_local_init:
-            Wrec = Wrec * locality
-
-        self.Wrec = nn.Parameter(Wrec, requires_grad=True)
+        # signed recurrent weights: directly learned in legacy mode, or a
+        # dense latent Vrec under a fixed kernel in persistent mode
+        self._initialise_recurrent_weights(locality)
 
         # input matrix is still learnable, but routing will be controlled by masks
         self.Win = nn.Parameter(
@@ -1112,7 +1626,6 @@ class LineEmbeddedRNN(VanillaRNN):
             if type(self.iters_per_action) in [int, np.int32, np.int64]
             else np.random.choice(self.iters_per_action)
         )
-
         for iter_ in range(network_iters):
             rec_noise = torch.randn(batch, self.Nrec, 1, device=self.z0.device) * self.rec_noise
 
@@ -1126,11 +1639,24 @@ class LineEmbeddedRNN(VanillaRNN):
                 input_mask = self.mask_loc + self.mask_rew + self.mask_wall
             ff_inp = (self.Win * input_mask) @ obs_col
 
-            rec_inp = self.Wrec @ self.r
+            # Deliberately resolve the effective matrix inside every microstep.
+            # Besides stating the persistent-kernel contract directly, this
+            # preserves the established persistent_geodesic autograd graph and
+            # therefore its numerical training trajectory.
+            rec_inp = self.effective_recurrent_weight() @ self.r
 
-            self.z = (1 - 1 / self.tau) * self.z + (1 / self.tau) * (
-                rec_inp + ff_inp + self.brec + rec_noise
-            )
+            if getattr(self, "spatial_tau_mode", "uniform") == "uniform":
+                # Preserve the literal established scalar update for every
+                # existing model/configuration, including old whole objects
+                # without the new attribute.
+                self.z = (1 - 1 / self.tau) * self.z + (1 / self.tau) * (
+                    rec_inp + ff_inp + self.brec + rec_noise
+                )
+            else:
+                inverse_tau = self.tau_per_unit.reciprocal()[None, :, None]
+                self.z = (1 - inverse_tau) * self.z + inverse_tau * (
+                    rec_inp + ff_inp + self.brec + rec_noise
+                )
 
             self.r = self.phi(self.z)
 
@@ -1158,19 +1684,52 @@ class LineEmbeddedRNN(VanillaRNN):
 
         return self.action
 
+    def _parameter_l2_base(self):
+        """Return the unscaled L2 quantity for this parameterization."""
+
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
+            # Branch normalization makes the radial scales of Vrec/A/B pure
+            # coordinate gauges. Penalizing those raw scales would drive them
+            # toward zero without shrinking the recurrent dynamics. Preserve
+            # the legacy meaning of W_reg by penalizing Wrec_effective once,
+            # while all non-recurrent parameters retain their existing L2.
+            recurrent_parameter_ids = {
+                id(self.Vrec),
+                id(self.Vrec_global_left),
+                id(self.Vrec_global_right),
+                id(self.recurrent_shared_gain),
+            }
+            l2_terms = [
+                torch.square(parameter).sum()
+                for parameter in self.parameters()
+                if id(parameter) not in recurrent_parameter_ids
+            ]
+            l2_terms.append(torch.square(self.effective_recurrent_weight()).sum())
+            return torch.stack(l2_terms).sum()
+
+        # Keep every established mode's parameter-L2 objective bitwise
+        # unchanged. Persistent modes historically penalize latent Vrec.
+        return torch.stack(
+            [torch.square(parameter).sum() for parameter in self.parameters()]
+        ).sum()
+
     def calc_parameter_reg(self):
         """
         Original L2 penalty + distance-weighted recurrent penalty.
         """
 
-        # original L2 regularisation on all parameters
-        l2_loss = self.W_reg * torch.stack(
-            [torch.square(p).sum() for p in self.parameters()]
-        ).sum()
+        recurrent_mode = getattr(self, "recurrent_mode", "legacy")
+        l2_loss = self.W_reg * self._parameter_l2_base()
 
-        # distance penalty on recurrent weights only
+        if recurrent_mode == "legacy":
+            recurrent_weight = self.Wrec
+        else:
+            recurrent_weight = self.effective_recurrent_weight()
+
+        # distance penalty on the matrix used by recurrent dynamics
         dist_loss = self.dist_reg * (
-            torch.abs(self.Wrec) * self.distance_matrix
+            torch.abs(recurrent_weight) * self.distance_matrix
         ).sum()
 
         return l2_loss + dist_loss
@@ -1192,6 +1751,12 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         line_decay=0.12,
         line_init_scale=1.5,
         use_local_init=True,
+        recurrent_mode="legacy",
+        recurrent_kernel_floor=0.0,
+        recurrent_global_rank=0,
+        recurrent_global_alpha=0.0,
+        recurrent_global_local_rms_ratio=0.0,
+        spatial_tau_mode="uniform",
         localize_loc_input=False,
         localize_rew_input=False,
         localize_wall_input=False,
@@ -1222,6 +1787,14 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             line_decay=line_decay,
             line_init_scale=line_init_scale,
             use_local_init=use_local_init,
+            recurrent_mode=recurrent_mode,
+            recurrent_kernel_floor=recurrent_kernel_floor,
+            recurrent_global_rank=recurrent_global_rank,
+            recurrent_global_alpha=recurrent_global_alpha,
+            recurrent_global_local_rms_ratio=(
+                recurrent_global_local_rms_ratio
+            ),
+            spatial_tau_mode=spatial_tau_mode,
             localize_loc_input=localize_loc_input,
             localize_rew_input=localize_rew_input,
             localize_wall_input=localize_wall_input,
@@ -1234,6 +1807,8 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
     def name(self):
         nonlin_str = "nonlinout" if self.nonlin_output else "linout"
         basename = super(VanillaRNN, self).name
+        recurrence_str = self._recurrent_name_suffix()
+        spatial_tau_str = self._spatial_tau_name_suffix()
 
         # if embedding has auto anchor-unit file, name the run accordingly
         if (self._embedding_dir() / "anchor_unit_indices.npy").exists():
@@ -1245,6 +1820,8 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             f"{basename}/N{self.Nrec}_{nonlin_str}"
             f"_cortical_{self.embedding_name}_eseed{self.embedding_seed}"
             f"_ld{self.line_decay}_dr{self.dist_reg}"
+            f"{recurrence_str}"
+            f"{spatial_tau_str}"
             f"_lfrac{self.local_fraction}"
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
@@ -1452,18 +2029,15 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
 
         self.register_buffer("readout_unit_mask", readout_mask)
 
+        # Register this fixed buffer before any further parameter draws. The
+        # operation consumes no RNG, so matched uniform/forward/reversed models
+        # have identical parameter initialization and training RNG state.
+        self._initialise_spatial_tau_profile()
+
         # local recurrent init on cortical geodesic distances
         locality = torch.exp(-self.distance_matrix / self.line_decay)
 
-        Wrec = (
-            self.line_init_scale
-            * torch.randn(self.Nrec, self.Nrec)
-            / np.sqrt(self.Nrec)
-        )
-        if self.use_local_init:
-            Wrec = Wrec * locality
-
-        self.Wrec = nn.Parameter(Wrec, requires_grad=True)
+        self._initialise_recurrent_weights(locality)
 
         # input matrix is learnable; routing handled by masks
         self.Win = nn.Parameter(

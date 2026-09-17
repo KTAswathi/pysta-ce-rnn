@@ -66,6 +66,20 @@ def test_manifest_separates_fixed_anchor_from_expanded_input_zone(tmp_path):
     provenance = build_cortical_mechanism_manifest(_CorticalModelStub(tmp_path))
 
     assert provenance["resolved_parameters"] == {
+        "recurrent_mode": "legacy",
+        "recurrent_kernel_floor": 0.0,
+        "recurrent_kernel_rms_scale": 1.0,
+        "recurrent_global_rank": 0,
+        "recurrent_global_alpha": 0.0,
+        "recurrent_global_local_rms_ratio": 0.0,
+        "recurrent_shared_gain": 0.0,
+        "recurrent_shared_gain_initial": 0.0,
+        "recurrent_branch_normalized_reference_total_rms": 0.0,
+        "recurrent_global_factor_seed": None,
+        "recurrent_local_scale": 1.0,
+        "recurrent_global_scale": 0.0,
+        "recurrent_target_global_rms": 0.0,
+        "recurrent_target_total_rms": 0.0,
         "local_fraction": 0.5,
         "dist_reg": 1e-7,
         "line_decay": 0.12,
@@ -90,6 +104,67 @@ def test_manifest_separates_fixed_anchor_from_expanded_input_zone(tmp_path):
     manifest = {"cortical_mechanism": provenance}
     resolved = resolve_anchor_reference_units(manifest, tmp_path, n_units=8)
     np.testing.assert_array_equal(resolved, [1, 3])
+
+
+def test_manifest_records_floored_recurrent_mode(tmp_path):
+    np.save(tmp_path / "anchor_unit_indices.npy", np.asarray([3, 1], dtype=np.int32))
+    model = _CorticalModelStub(tmp_path)
+    model.recurrent_mode = "persistent_geodesic_floored"
+    model.recurrent_kernel_floor = 0.05
+    model.recurrent_kernel_rms_scale = 0.8174818
+
+    resolved = build_cortical_mechanism_manifest(model)["resolved_parameters"]
+    assert resolved["recurrent_mode"] == "persistent_geodesic_floored"
+    assert resolved["recurrent_kernel_floor"] == 0.05
+    assert resolved["recurrent_kernel_rms_scale"] == pytest.approx(0.8174818)
+
+
+def test_manifest_records_separate_lowrank_recurrent_branches(tmp_path):
+    np.save(tmp_path / "anchor_unit_indices.npy", np.asarray([3, 1], dtype=np.int32))
+    model = _CorticalModelStub(tmp_path)
+    model.recurrent_mode = "persistent_geodesic_lowrank_global"
+    model.recurrent_global_rank = 8
+    model.recurrent_global_alpha = 0.05
+    model.recurrent_global_factor_seed = 9_876_543
+    model.recurrent_local_scale = torch.tensor(0.8042)
+    model.recurrent_global_scale = torch.tensor(0.1173)
+    model.recurrent_target_global_rms = torch.tensor(0.0041)
+    model.recurrent_target_total_rms = torch.tensor(0.0207)
+
+    resolved = build_cortical_mechanism_manifest(model)["resolved_parameters"]
+    assert resolved["recurrent_mode"] == "persistent_geodesic_lowrank_global"
+    assert resolved["recurrent_global_rank"] == 8
+    assert resolved["recurrent_global_alpha"] == 0.05
+    assert resolved["recurrent_global_factor_seed"] == 9_876_543
+    assert resolved["recurrent_local_scale"] == pytest.approx(0.8042)
+    assert resolved["recurrent_global_scale"] == pytest.approx(0.1173)
+    assert resolved["recurrent_target_global_rms"] == pytest.approx(0.0041)
+    assert resolved["recurrent_target_total_rms"] == pytest.approx(0.0207)
+
+
+def test_manifest_records_branch_normalized_recurrent_controls(tmp_path):
+    np.save(tmp_path / "anchor_unit_indices.npy", np.asarray([3, 1], dtype=np.int32))
+    model = _CorticalModelStub(tmp_path)
+    model.recurrent_mode = "persistent_geodesic_lowrank_global_normalized"
+    model.recurrent_global_rank = 8
+    model.recurrent_global_alpha = 0.05
+    model.recurrent_global_local_rms_ratio = 0.49
+    model.recurrent_shared_gain = torch.nn.Parameter(torch.tensor(0.0042))
+    model.recurrent_shared_gain_initial = torch.tensor(0.0038)
+    model.recurrent_branch_normalized_reference_total_rms = torch.tensor(0.0043)
+
+    resolved = build_cortical_mechanism_manifest(model)["resolved_parameters"]
+    assert resolved["recurrent_mode"] == (
+        "persistent_geodesic_lowrank_global_normalized"
+    )
+    assert resolved["recurrent_global_rank"] == 8
+    assert resolved["recurrent_global_alpha"] == 0.05
+    assert resolved["recurrent_global_local_rms_ratio"] == 0.49
+    assert resolved["recurrent_shared_gain"] == pytest.approx(0.0042)
+    assert resolved["recurrent_shared_gain_initial"] == pytest.approx(0.0038)
+    assert resolved[
+        "recurrent_branch_normalized_reference_total_rms"
+    ] == pytest.approx(0.0043)
 
 
 def test_manifest_rejects_tampered_recipient_zone(tmp_path):

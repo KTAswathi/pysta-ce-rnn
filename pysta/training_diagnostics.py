@@ -93,17 +93,25 @@ def _split_parameter_regularizer(agent) -> tuple[float, float, float]:
 
     coefficient = float(getattr(agent, "W_reg", 0.0))
     if coefficient:
-        l2_base = torch.stack(
-            [torch.square(parameter).sum() for parameter in agent.parameters()]
-        ).sum()
+        parameter_l2_base = getattr(agent, "_parameter_l2_base", None)
+        if callable(parameter_l2_base):
+            l2_base = parameter_l2_base()
+        else:
+            l2_base = torch.stack(
+                [torch.square(parameter).sum() for parameter in agent.parameters()]
+            ).sum()
         l2 = coefficient * l2_base
     else:
         l2 = torch.zeros((), dtype=dtype, device=device)
 
     distance_coefficient = float(getattr(agent, "dist_reg", 0.0))
     if distance_coefficient and hasattr(agent, "distance_matrix"):
+        effective_weight = getattr(agent, "effective_recurrent_weight", None)
+        recurrent_weight = (
+            effective_weight() if callable(effective_weight) else agent.Wrec
+        )
         distance = distance_coefficient * (
-            torch.abs(agent.Wrec) * agent.distance_matrix
+            torch.abs(recurrent_weight) * agent.distance_matrix
         ).sum()
     else:
         distance = torch.zeros((), dtype=dtype, device=device)

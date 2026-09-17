@@ -196,6 +196,33 @@ def test_schedule_is_exact_deterministic_base_major_factorial():
         )
 
 
+def test_factorial_schedule_uses_one_deterministic_nonendpoint_start_per_base():
+    first = pysta.tasks.make_fmri_evaluation_schedule(_kwargs())
+    repeated = pysta.tasks.make_fmri_evaluation_schedule(_kwargs())
+
+    assert len(first) == len(repeated) == 5 * 2 * 2 == 20
+    for base_index, configuration in enumerate(BASES):
+        base_cells = [
+            cell for cell in first if cell.base_configuration_index == base_index
+        ]
+        repeated_cells = [
+            cell
+            for cell in repeated
+            if cell.base_configuration_index == base_index
+        ]
+        assert len(base_cells) == len(repeated_cells) == 4
+
+        starts = {
+            int(cell.environment.start_location[0]) for cell in base_cells
+        }
+        repeated_starts = {
+            int(cell.environment.start_location[0]) for cell in repeated_cells
+        }
+        assert len(starts) == 1
+        assert starts == repeated_starts
+        assert starts.isdisjoint({configuration[0], configuration[3]})
+
+
 def test_factorial_evaluation_is_frozen_autonomous_and_restores_state_and_rng():
     # Keep this behavioral test short; the schedule/default test above guards
     # the intended five-loop scanner setting.

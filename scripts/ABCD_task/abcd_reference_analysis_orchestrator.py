@@ -409,7 +409,6 @@ def resolve_managed_run(
         raise ValueError(f"Managed run is not an ABCD task configuration: {config}")
     if run.get("task") not in (None, "abcd_fmri"):
         raise ValueError(f"Managed run metadata is not task='abcd_fmri': {config}")
-    _validate_frozen_managed_run(document, run_dir)
 
     data_root = root / "data"
     analysis_parent = data_root / "abcd_task_analyses"

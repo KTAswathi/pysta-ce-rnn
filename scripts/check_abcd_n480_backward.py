@@ -77,12 +77,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--line-decay", type=float, default=0.12)
     parser.add_argument("--line-init-scale", type=float, default=1.0)
     parser.add_argument("--use-local-init", type=int, choices=(0, 1), default=1)
+    parser.add_argument(
+        "--local-fraction",
+        type=float,
+        default=0.25,
+        help="fraction of recurrent units receiving localized ABCD spatial inputs",
+    )
     parser.add_argument("--embedding-name", default="mpfc_projected_mask_linear0p1")
     parser.add_argument("--embedding-species", default="human")
     parser.add_argument("--embedding-seed", type=int, default=42)
     parser.add_argument("--force-optimal", type=int, choices=(0, 1), default=1)
     parser.add_argument("--greedy", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--json", action="store_true", dest="as_json")
     return parser
@@ -182,6 +188,7 @@ def _make_agent(args: argparse.Namespace, environment: ABCDFMRIEnv):
         line_decay=args.line_decay,
         line_init_scale=args.line_init_scale,
         use_local_init=bool(args.use_local_init),
+        local_fraction=args.local_fraction,
         readout_mode="global",
     )
     if args.model_type == "lineembedded":
@@ -428,6 +435,11 @@ def run_backward_check(args: argparse.Namespace) -> dict[str, Any]:
             "iters_per_action": args.iters_per_action,
             "tau": args.tau,
             "force_optimal": bool(args.force_optimal),
+            "local_fraction": (
+                float(args.local_fraction)
+                if args.model_type != "vanilla"
+                else None
+            ),
             "recurrent_noise": args.rec_noise,
         },
         "task": sequence,

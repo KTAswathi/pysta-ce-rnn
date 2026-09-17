@@ -1105,8 +1105,52 @@ def build_cortical_mechanism_manifest(model: Any) -> dict[str, Any]:
             )
     mask_int = recipient_mask.astype(np.uint8)
     seed_hash = array_sha256(seed_indices)
-    return {
+    result = {
         "resolved_parameters": {
+            "recurrent_mode": str(getattr(model, "recurrent_mode", "legacy")),
+            "recurrent_kernel_floor": float(
+                getattr(model, "recurrent_kernel_floor", 0.0)
+            ),
+            "recurrent_kernel_rms_scale": float(
+                getattr(model, "recurrent_kernel_rms_scale", 1.0)
+            ),
+            "recurrent_global_rank": int(
+                getattr(model, "recurrent_global_rank", 0)
+            ),
+            "recurrent_global_alpha": float(
+                getattr(model, "recurrent_global_alpha", 0.0)
+            ),
+            "recurrent_global_local_rms_ratio": float(
+                getattr(model, "recurrent_global_local_rms_ratio", 0.0)
+            ),
+            "recurrent_shared_gain": float(
+                getattr(model, "recurrent_shared_gain", 0.0)
+            ),
+            "recurrent_shared_gain_initial": float(
+                getattr(model, "recurrent_shared_gain_initial", 0.0)
+            ),
+            "recurrent_branch_normalized_reference_total_rms": float(
+                getattr(
+                    model,
+                    "recurrent_branch_normalized_reference_total_rms",
+                    0.0,
+                )
+            ),
+            "recurrent_global_factor_seed": getattr(
+                model, "recurrent_global_factor_seed", None
+            ),
+            "recurrent_local_scale": float(
+                getattr(model, "recurrent_local_scale", 1.0)
+            ),
+            "recurrent_global_scale": float(
+                getattr(model, "recurrent_global_scale", 0.0)
+            ),
+            "recurrent_target_global_rms": float(
+                getattr(model, "recurrent_target_global_rms", 0.0)
+            ),
+            "recurrent_target_total_rms": float(
+                getattr(model, "recurrent_target_total_rms", 0.0)
+            ),
             "local_fraction": float(model.local_fraction),
             "dist_reg": float(model.dist_reg),
             "line_decay": float(model.line_decay),
@@ -1154,6 +1198,35 @@ def build_cortical_mechanism_manifest(model: Any) -> dict[str, Any]:
             "uses_expanded_input_recipient_zone": False,
         },
     }
+    tau_per_unit = getattr(model, "tau_per_unit", None)
+    if torch.is_tensor(tau_per_unit):
+        tau_values = np.asarray(tau_per_unit.detach().cpu(), dtype=np.float64)
+        if tau_values.shape != (n_units,) or not np.all(np.isfinite(tau_values)):
+            raise ValueError(
+                "tau_per_unit must be a finite vector matching Nrec."
+            )
+        mode = str(getattr(model, "spatial_tau_mode", "uniform"))
+        if mode not in {"forward", "reversed"}:
+            raise ValueError(
+                "A model with tau_per_unit must declare forward or reversed "
+                f"spatial_tau_mode, got {mode!r}."
+            )
+        profile = {
+            "mode": mode,
+            "mapping": (
+                "stable rank of mean geodesic distance to the full fixed "
+                "anatomical Area-25 seed; forward is near-fast/far-slow and "
+                "reversed uses the identical tau multiset in reverse"
+            ),
+            "minimum": float(tau_values.min()),
+            "maximum": float(tau_values.max()),
+            "arithmetic_mean": float(tau_values.mean()),
+            "unit_count": int(tau_values.size),
+            "values_sha256": array_sha256(tau_values.astype(np.float32)),
+        }
+        result["resolved_parameters"]["spatial_tau_mode"] = mode
+        result["spatial_tau_profile"] = profile
+    return result
 
 
 def build_analysis_manifest(

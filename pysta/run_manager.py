@@ -448,6 +448,21 @@ def derive_runtime_config(
         value = getattr(model, name, None)
         if torch.is_tensor(value):
             result[f"{name}_sha256"] = sha256_tensor(value)
+    tau_per_unit = getattr(model, "tau_per_unit", None)
+    if torch.is_tensor(tau_per_unit):
+        tau_values = tau_per_unit.detach()
+        result["spatial_tau_profile"] = {
+            "mode": str(model.spatial_tau_mode),
+            "mapping": (
+                "stable rank of mean normalized geodesic distance to the full "
+                "fixed anatomical Area-25 seed"
+            ),
+            "minimum": float(tau_values.min().cpu()),
+            "maximum": float(tau_values.max().cpu()),
+            "arithmetic_mean": float(tau_values.mean().cpu()),
+            "unit_count": int(tau_values.numel()),
+            "values_sha256": sha256_tensor(tau_values),
+        }
     return result
 
 
@@ -520,6 +535,14 @@ def build_model_summary(
         },
         "dynamics_and_losses": {
             "tau": arguments.get("tau"),
+            **(
+                {
+                    "spatial_tau_mode": arguments.get("spatial_tau_mode"),
+                    "spatial_tau_profile": derived.get("spatial_tau_profile"),
+                }
+                if arguments.get("spatial_tau_mode", "uniform") != "uniform"
+                else {}
+            ),
             "iters_per_action": arguments.get("iters_per_action"),
             "rec_noise": arguments.get("rec_noise"),
             "r_reg": arguments.get("r_reg"),
@@ -528,6 +551,17 @@ def build_model_summary(
             "dist_reg": arguments.get("dist_reg"),
         },
         "cortical_mechanism": {
+            "recurrent_mode": arguments.get("recurrent_mode", "legacy"),
+            "recurrent_kernel_floor": arguments.get(
+                "recurrent_kernel_floor", 0.0
+            ),
+            "recurrent_global_rank": arguments.get("recurrent_global_rank", 0),
+            "recurrent_global_alpha": arguments.get(
+                "recurrent_global_alpha", 0.0
+            ),
+            "recurrent_global_local_rms_ratio": arguments.get(
+                "recurrent_global_local_rms_ratio", 0.0
+            ),
             "embedding_name": arguments.get("embedding_name"),
             "embedding_species": arguments.get("embedding_species"),
             "embedding_seed": arguments.get("embedding_seed"),
@@ -565,6 +599,20 @@ def build_training_config(
         for key, value in sorted(kwargs.items())
         if key not in NON_CONFIG_ARGUMENTS
     }
+    # Do not let the new mode-specific default alter the scientific identity
+    # of legacy or already-established persistent modes. Historical configs
+    # reconstruct through the constructor default exactly as before.
+    if (
+        arguments.get("recurrent_mode", "legacy")
+        != "persistent_geodesic_lowrank_global_normalized"
+        and arguments.get("recurrent_global_local_rms_ratio", 0.0) == 0.0
+    ):
+        arguments.pop("recurrent_global_local_rms_ratio", None)
+    # The orthogonal tau-gradient control is absent from all historical
+    # configs. Omit its disabled default so constructing any established mode
+    # retains the exact previous managed scientific identity.
+    if arguments.get("spatial_tau_mode", "uniform") == "uniform":
+        arguments.pop("spatial_tau_mode", None)
     derived = derive_runtime_config(
         env,
         model,

@@ -100,6 +100,18 @@ def parse_args(**kwargs):
     parser.add_argument('--force_optimal', default=1, type=int, help=_tagged(ABCD_AND_MAZE, "if true, use an optimal environment action to advance training trajectories; ABCD evaluation remains autonomous"))
     parser.add_argument('--iters_per_action', nargs="+", type=int, default=[10], help=_tagged(ABCD_AND_MAZE, "recurrent microsteps per environment timestep"))
     parser.add_argument('--tau', default=5.0, type=float, help=_tagged(ABCD_AND_MAZE, "leaky-RNN update timescale; 1 removes externally imposed autocorrelation"))
+    parser.add_argument(
+        '--spatial_tau_mode',
+        choices=['uniform', 'forward', 'reversed'],
+        default='uniform',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "fixed Area-25-distance timescale assignment: uniform keeps the "
+            "legacy scalar tau; forward assigns 0.6*tau to 1.4*tau from "
+            "Area-25-near to far, and reversed assigns the same values in "
+            "the opposite order",
+        ),
+    )
 
     # mini-CERNN args
     parser.add_argument(
@@ -112,6 +124,67 @@ def parse_args(**kwargs):
     parser.add_argument('--use_local_init', default=1, type=int, help=_tagged(ABCD_EMBEDDED, "if true, apply distance-biased recurrent initialisation"))
     parser.add_argument('--line_decay', type=float, default=0.12, help=_tagged(ABCD_EMBEDDED, "distance-decay scale for recurrent initialisation"))
     parser.add_argument('--line_init_scale', type=float, default=1.0, help=_tagged(ABCD_EMBEDDED, "scale of recurrent weights before locality modulation"))
+    parser.add_argument(
+        '--recurrent_mode',
+        choices=[
+            'legacy',
+            'persistent_geodesic',
+            'persistent_geodesic_floored',
+            'persistent_geodesic_lowrank_global',
+            'persistent_geodesic_lowrank_global_normalized',
+        ],
+        default='legacy',
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "recurrent parameterization: directly learned Wrec (legacy default), "
+            "a fixed pure/floored geodesic kernel times learned dense Vrec, "
+            "separate persistent-geodesic and low-rank global branches, or "
+            "the same branches with a persistent RMS ratio and shared gain",
+        ),
+    )
+    parser.add_argument(
+        '--recurrent_kernel_floor',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "alpha in the RMS-matched floored kernel; must be zero unless "
+            "--recurrent_mode persistent_geodesic_floored is selected",
+        ),
+    )
+    parser.add_argument(
+        '--recurrent_global_rank',
+        type=int,
+        default=0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "rank of the learned global branch; must be zero unless a "
+            "persistent_geodesic_lowrank_global recurrent mode is selected",
+        ),
+    )
+    parser.add_argument(
+        '--recurrent_global_alpha',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "reference floor fraction whose realized global and total initial "
+            "RMS define the low-rank modes' matched initialization; in the "
+            "normalized mode the explicit branch ratio replaces its global "
+            "RMS after preserving the reference total RMS",
+        ),
+    )
+    parser.add_argument(
+        '--recurrent_global_local_rms_ratio',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "fixed effective global/local branch RMS ratio; must be positive "
+            "only when --recurrent_mode "
+            "persistent_geodesic_lowrank_global_normalized is selected",
+        ),
+    )
 
     # local input/output anatomy options
     parser.add_argument('--localize_loc_input', default=1, type=int, help=_tagged(ABCD_ROUTING_IGNORED, "legacy maze-routing flag; it is stored in the model name but ABCD routes current and instruction locations locally through its environment interface"))
@@ -265,6 +338,24 @@ def parse_args(**kwargs):
         parameters[key] = value
 
     parameters = apply_task_defaults(parameters)
+
+    if parameters["spatial_tau_mode"] not in {
+        "uniform",
+        "forward",
+        "reversed",
+    }:
+        raise ValueError(
+            "spatial_tau_mode must be uniform, forward, or reversed; "
+            f"got {parameters['spatial_tau_mode']!r}"
+        )
+    if (
+        parameters["spatial_tau_mode"] != "uniform"
+        and parameters["model_type"] != "corticallyembedded"
+    ):
+        raise ValueError(
+            "spatial_tau_mode forward/reversed is available only for "
+            "model_type=corticallyembedded"
+        )
         
     bool_parameters = [
         "changing_trial_maze",

@@ -15,6 +15,8 @@ from scripts.ABCD_task.analyse_abcd_local_rsa import (
     _future_sequences,
     build_model_rdms,
     cross_repeat_spearman_rdm,
+    positive_evidence_is_valid,
+    reward_a_feedback_rdm,
     run_local_rsa,
     summarize_beta_map,
     valid_rdm_entries,
@@ -214,11 +216,39 @@ def test_rsa_split_targets_entry_selection_and_cross_repeat_symmetry():
         n_loops=5,
     )
     model_rdms, names = build_model_rdms(design)
-    reward_a = design.is_reward & (design.abstract_goal == 0)
-    expected_feedback = (reward_a[:, None] != reward_a[None, :]).astype(float)
+    expected_feedback = np.asarray(
+        [
+            [0.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ]
+    )
     feedback_index = names.index("reward_a_feedback")
     np.testing.assert_array_equal(model_rdms[feedback_index], expected_feedback)
-    assert model_rdms[feedback_index, 1, 3] == 0.0
+    assert model_rdms[feedback_index, 1, 3] == 1.0
+
+
+def test_reward_a_feedback_rdm_complete_human_method_pattern():
+    # Two reward-A conditions model separate configurations/repeats.  Only
+    # their 2x2 comparison block retains zero dissimilarity; every other entry
+    # is maximally dissimilar, including non-A/non-A comparisons.
+    is_reward = np.asarray([True, True, False, True, True, False])
+    abstract_goal = np.asarray([0, 1, 0, 2, 0, 3])
+    expected = np.asarray(
+        [
+            [0, 1, 1, 1, 0, 1],
+            [1, 1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1, 1],
+            [0, 1, 1, 1, 0, 1],
+            [1, 1, 1, 1, 1, 1],
+        ],
+        dtype=float,
+    )
+    np.testing.assert_array_equal(
+        reward_a_feedback_rdm(is_reward, abstract_goal), expected
+    )
 
 
 def test_rsa_primary_com_matches_strict_percentile_surface_components():
@@ -239,3 +269,30 @@ def test_rsa_primary_com_matches_strict_percentile_surface_components():
     np.testing.assert_array_equal(result["strongest_units"], [3, 4])
     expected_z = (10 * 3 + 9 * 4) / 19
     assert np.isclose(result["primary_surface_z"], expected_z)
+    assert result["positive_evidence_valid"] is True
+
+
+def test_rsa_all_negative_map_retains_com_but_fails_positive_evidence():
+    beta = np.asarray([-6.0, -5.0, -4.0, -3.0, -2.0, -1.0])
+    coords = np.column_stack((np.zeros(6), np.zeros(6), np.arange(6)))
+    adjacency = (
+        np.asarray([1]),
+        np.asarray([0, 2]),
+        np.asarray([1, 3]),
+        np.asarray([2, 4]),
+        np.asarray([3, 5]),
+        np.asarray([4]),
+    )
+    result = summarize_beta_map(
+        beta, coords, adjacency, np.arange(6, dtype=float), percentile=60.0
+    )
+    assert result["cutoff"] < 0.0
+    assert result["primary_mass"] < 0.0
+    assert np.isfinite(result["primary_surface_z"])
+    assert result["positive_evidence_valid"] is False
+
+
+def test_rsa_positive_evidence_requires_positive_cutoff_and_component_mass():
+    assert positive_evidence_is_valid(0.1, 1.0) is True
+    assert positive_evidence_is_valid(0.0, 1.0) is False
+    assert positive_evidence_is_valid(0.1, 0.0) is False
