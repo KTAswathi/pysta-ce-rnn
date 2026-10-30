@@ -1157,6 +1157,18 @@ def build_cortical_mechanism_manifest(model: Any) -> dict[str, Any]:
             "use_local_init": bool(model.use_local_init),
             "line_init_scale": float(model.line_init_scale),
             "readout_mode": str(model.readout_mode),
+            # Two-port directional family only (omitted for every other mode so
+            # historical manifests keep their exact key set).
+            **(
+                {
+                    "recurrent_direction_bias": float(
+                        getattr(model, "recurrent_direction_bias", 0.0)
+                    ),
+                }
+                if str(getattr(model, "recurrent_mode", "legacy"))
+                == "persistent_geodesic_directional"
+                else {}
+            ),
         },
         "input_routing_modes": routing_modes,
         "observation_group_input_indices": observation_groups,
@@ -1198,6 +1210,221 @@ def build_cortical_mechanism_manifest(model: Any) -> dict[str, Any]:
             "uses_expanded_input_recipient_zone": False,
         },
     }
+    # Two-port family: record the dorsal (opposite-end) instruction port only
+    # when some observation group is actually routed there, so historical
+    # manifests keep their exact key set.
+    opposite_groups = sorted(
+        name for name, mode in routing_modes.items() if mode == "opposite_end"
+    )
+    if opposite_groups:
+        opposite_value = getattr(model, "opposite_end_unit_mask", None)
+        if opposite_value is None:
+            raise ValueError(
+                "Observation groups are routed opposite_end but the model has "
+                "no opposite_end_unit_mask."
+            )
+        opposite_mask = np.asarray(
+            torch.as_tensor(opposite_value).detach().cpu(), dtype=np.bool_
+        ).reshape(-1)
+        if opposite_mask.shape != (n_units,) or not np.any(opposite_mask):
+            raise ValueError(
+                "opposite_end_unit_mask must be a non-empty vector matching Nrec."
+            )
+        for group in opposite_groups:
+            buffer_name = mask_buffers.get(group)
+            if buffer_name is None or not hasattr(model, buffer_name):
+                raise ValueError(
+                    f"Missing runtime input mask for opposite-end group {group!r}."
+                )
+            group_mask = np.asarray(
+                torch.as_tensor(getattr(model, buffer_name)).detach().cpu()
+            )
+            group_indices = observation_groups[group]
+            if group_mask.shape != (n_units, int(model.Nin)) or not np.all(
+                group_mask[:, group_indices] == opposite_mask[:, None]
+            ):
+                raise ValueError(
+                    f"Runtime input mask for {group!r} differs from "
+                    "opposite_end_unit_mask."
+                )
+        opposite_indices = np.flatnonzero(opposite_mask).astype(np.int64)
+        opposite_int = opposite_mask.astype(np.uint8)
+        result["opposite_input_recipient_zone"] = {
+            "definition": (
+                "actual recurrent units receiving every observation group routed "
+                "as opposite_end (the band farthest from the anatomical anchor "
+                "seed; the two-port family's dorsal instruction port)"
+            ),
+            "observation_groups": opposite_groups,
+            "unit_mask": opposite_int,
+            "unit_mask_sha256": array_sha256(opposite_int),
+            "unit_indices": opposite_indices,
+            "unit_indices_sha256": array_sha256(opposite_indices),
+            "unit_count": int(len(opposite_indices)),
+            "overlaps_local_input_recipient_zone": bool(
+                np.any(opposite_mask & recipient_mask)
+            ),
+        }
+    # Optional conveyor-belt mechanisms: recorded only when enabled, so
+    # historical manifests keep their exact key set.
+    mechanisms: dict[str, Any] = {}
+    if getattr(model, "reward_gated_shift_enabled", False):
+        mechanisms["reward_gated_shift"] = {
+            "bias": float(model.reward_gated_shift_bias),
+            "gate": str(model.reward_gated_shift_gate),
+            "gate_channels": np.asarray(
+                torch.as_tensor(model.reward_gated_shift_gate_channels).detach().cpu(),
+                dtype=np.int64,
+            ),
+            "kernel_rms_scale": float(
+                getattr(model, "reward_gated_shift_kernel_rms_scale", 1.0)
+            ),
+            "kernel_sha256": array_sha256(model.reward_gated_shift_kernel),
+            "definition": (
+                "rec_inp += gate * (kernel_shift * Vrec_shift) @ r; kernel_shift "
+                "is the RMS-matched direction-biased geodesic kernel; gate is the "
+                "named observation channel"
+            ),
+        }
+    if getattr(model, "conduction_delays_enabled", False):
+        lags = np.asarray(
+            torch.as_tensor(model.conduction_delay_lags).detach().cpu(), dtype=np.int64
+        )
+        mechanisms["conduction_delay"] = {
+            "velocity_normalized_units_per_microstep": float(model.conduction_velocity),
+            "bin_microsteps": int(model.conduction_delay_bin_microsteps),
+            "mode": str(model.conduction_delay_mode),
+            "n_bins": int(lags.size),
+            "max_lag_microsteps": int(lags.max()) if lags.size else 0,
+            "lags_microsteps": lags,
+            "bin_index_sha256": array_sha256(model.conduction_delay_bin_index),
+            "definition": (
+                "rec_inp = sum_k (W * mask_k) @ r(t - lag_k), lag = "
+                "round(D / velocity) floored to the bin width"
+            ),
+        }
+    if getattr(model, "noise_multiplier_enabled", False):
+        mechanisms["zone_noise_multiplier"] = {
+            "multiplier": float(model.input_zone_noise_multiplier),
+            "zone": str(model.noise_multiplier_zone),
+            "profile": (
+                "1 + (m - 1) * (1 - d / d_max), d = normalized geodesic seed distance"
+                if model.noise_multiplier_zone == "gradient"
+                else "1 + (m - 1) * d / d_max, d = normalized geodesic seed distance"
+                if model.noise_multiplier_zone == "reversed_gradient"
+                else "1 + (m - 1) * zone_mask"
+            ),
+            "scale_per_unit_sha256": array_sha256(model.recurrent_noise_scale_per_unit),
+        }
+    if getattr(model, "divisive_normalization_enabled", False):
+        mechanisms["divisive_normalization"] = {
+            "strength": float(model.divisive_normalization_strength),
+            "radius_normalized_units": float(model.divisive_normalization_radius),
+            "pool_kernel_sha256": array_sha256(model.divisive_pool_kernel),
+            "definition": "r = relu(z) / (1 + strength * pool_kernel @ relu(z))",
+        }
+    if getattr(model, "adaptation_enabled", False):
+        mechanisms["spike_frequency_adaptation"] = {
+            "strength": float(model.adaptation_strength),
+            "tau_microsteps": float(model.adaptation_tau),
+            "spatially_uniform": True,
+            "definition": (
+                "drive_i -= strength * a_i with a_i <- (1 - 1/tau) a_i + "
+                "(1/tau) r_i per microstep, a_i = 0 at block start"
+            ),
+        }
+    if getattr(model, "reward_state_reset_enabled", False):
+        mechanisms["reward_state_reset"] = {
+            "strength": float(model.reward_state_reset_strength),
+            "profile": str(model.reward_state_reset_profile),
+            "gate_channels": np.asarray(
+                torch.as_tensor(model.reward_event_gate_channels).detach().cpu(),
+                dtype=np.int64,
+            ),
+            "factor_per_unit_sha256": array_sha256(model.reward_state_reset_factor),
+            "definition": (
+                "once per reward-dwell event (first microstep): z_i <- (1 - "
+                "strength * p_i) z_i; area25_linear p_i = 1 at the unit nearest "
+                "the Area-25 seed, 0 at the farthest, linear in normalized seed "
+                "distance; reversed_area25_linear mirrors it"
+            ),
+        }
+    if (
+        getattr(model, "reward_cyclic_transport_enabled", False)
+        and getattr(model, "reward_cyclic_transport_mode", "gaussian")
+        == "protected_cycle"
+    ):
+        mechanisms["reward_cyclic_transport"] = {
+            "mode": "protected_cycle",
+            "strength": float(model.reward_cyclic_transport_strength),
+            "slots": int(model.reward_cyclic_transport_slots),
+            "units_per_slot": int(model.h2_bank_indices.shape[1]),
+            "additional_memory_state_units": int(model.Nrec),
+            "gate_channels": np.asarray(
+                torch.as_tensor(model.reward_event_gate_channels).detach().cpu(),
+                dtype=np.int64,
+            ),
+            "bank_indices": np.asarray(
+                torch.as_tensor(model.h2_bank_indices).detach().cpu(), dtype=np.int64
+            ),
+            "bank_indices_sha256": array_sha256(model.h2_bank_indices),
+            "permutation_sha256": array_sha256(model.h2_permutation),
+            "operator_sha256": array_sha256(model.reward_cyclic_transport_operator),
+            "instruction_loader_recurrent_weight_sha256": array_sha256(
+                model.effective_recurrent_weight()
+            ),
+            "shared_navigation_reader_recurrent_weight_sha256": array_sha256(
+                model.h2_reader_recurrent_weight()
+            ),
+            "definition": (
+                "instruction-loaded protected Nrec-dimensional memory m; held "
+                "unchanged between rewards; at reward onset m <- P m, where "
+                "P is a fixed exact cyclic permutation of equal-size banks "
+                "(unchanged near port first, remaining units ranked by Area-25 "
+                "distance, bijective monotonic geodesic lane matching); "
+                "P**slots = I. Each task action "
+                "starts its working state from m and uses the same bank-local "
+                "reader weights, bias and contextual inputs, with no inter-bank "
+                "navigation recurrence; current location and action readout "
+                "access only the near bank. Working state cannot write back "
+                "into the protected memory. Spatial slots, cyclic advance, "
+                "shared code/readout and protected holding are architectural; "
+                "goal content, execution-order loading and navigation are learned."
+            ),
+            "neural_analysis_state": (
+                "the existing Nrec-dimensional working activity; the additional "
+                "protected memory is not appended to the frozen neural analyses"
+            ),
+        }
+    elif getattr(model, "reward_cyclic_transport_enabled", False):
+        mechanisms["reward_cyclic_transport"] = {
+            "strength": float(model.reward_cyclic_transport_strength),
+            "displacement_normalized_units": float(
+                model.reward_cyclic_transport_displacement
+            ),
+            "interpolation_width_normalized_units": float(
+                getattr(model, "reward_cyclic_transport_width", float("nan"))
+            ),
+            "cycle_length_normalized_units": float(
+                getattr(model, "reward_cyclic_transport_cycle_length", float("nan"))
+            ),
+            "gate_channels": np.asarray(
+                torch.as_tensor(model.reward_event_gate_channels).detach().cpu(),
+                dtype=np.int64,
+            ),
+            "operator_sha256": array_sha256(model.reward_cyclic_transport_operator),
+            "definition": (
+                "once per reward-dwell event (first microstep): z <- (1 - g) z + "
+                "g T z; T is fixed, row-normalized, content-agnostic: row i "
+                "resamples the state one displacement farther from the Area-25 "
+                "seed along the geodesic (Gaussian width displacement/3 in both "
+                "D_ij - displacement and (a_j - a_i) - displacement); rows whose "
+                "sampling point lies beyond the farthest unit wrap to the ventral "
+                "edge at cyclic offset a_j + L - a_i"
+            ),
+        }
+    if mechanisms:
+        result["conveyor_mechanisms"] = mechanisms
     tau_per_unit = getattr(model, "tau_per_unit", None)
     if torch.is_tensor(tau_per_unit):
         tau_values = np.asarray(tau_per_unit.detach().cpu(), dtype=np.float64)

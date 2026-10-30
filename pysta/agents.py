@@ -17,6 +17,7 @@ RECURRENT_MODES = (
     "persistent_geodesic_floored",
     "persistent_geodesic_lowrank_global",
     "persistent_geodesic_lowrank_global_normalized",
+    "persistent_geodesic_directional",
 )
 PERSISTENT_RECURRENT_MODES = RECURRENT_MODES[1:]
 BRANCH_NORMALIZED_RECURRENT_MODE = (
@@ -26,6 +27,37 @@ LOWRANK_GLOBAL_RECURRENT_MODES = (
     "persistent_geodesic_lowrank_global",
     BRANCH_NORMALIZED_RECURRENT_MODE,
 )
+# Opt-in two-port family: a pure persistent geodesic kernel whose magnitude is
+# biased along the Area-25-distance axis (positive bias favours transmission
+# from Area-25-far/dorsal units toward Area-25-near/ventral units) and is then
+# RMS-matched to the symmetric kernel so only direction, not total recurrent
+# strength, differs from ``persistent_geodesic``.
+DIRECTIONAL_RECURRENT_MODE = "persistent_geodesic_directional"
+KERNEL_ONLY_PERSISTENT_RECURRENT_MODES = (
+    "persistent_geodesic",
+    "persistent_geodesic_floored",
+    DIRECTIONAL_RECURRENT_MODE,
+)
+# Optional, independently switchable conveyor-belt mechanisms.  Every one of
+# them is disabled by its default value, adds no parameters/buffers and
+# consumes no RNG when disabled, and is omitted from the managed run identity
+# at its default, so historical configurations are bit-for-bit unchanged.
+SHIFT_GATE_MODES = ("reward", "navigation")
+CONDUCTION_DELAY_MODES = ("geodesic", "shuffled")
+NOISE_MULTIPLIER_ZONES = (
+    "same_end",
+    "opposite_end",
+    "global",
+    "gradient",
+    "reversed_gradient",
+)
+GRADED_NOISE_MULTIPLIER_ZONES = ("gradient", "reversed_gradient")
+# H1: reward-locked graded state reset (profile in normalized seed distance);
+# H2: reward-clocked content-preserving cyclic transport.  Both act once per
+# reward-dwell event, are content-agnostic, and are disabled at strength 0.
+REWARD_STATE_RESET_PROFILES = ("area25_linear", "reversed_area25_linear")
+_SHIFT_RECURRENT_SEED_OFFSET = 0x53484946545F5631  # "SHIFT_V1"
+_CONDUCTION_SHUFFLE_SEED_OFFSET = 0x44454C41595F5631  # "DELAY_V1"
 SPATIAL_TAU_MODES = ("uniform", "forward", "reversed")
 SPATIAL_TAU_MIN_FACTOR = 0.6
 SPATIAL_TAU_MAX_FACTOR = 1.4
@@ -841,6 +873,25 @@ class LineEmbeddedRNN(VanillaRNN):
         localize_wall_input=False,
         local_fraction=1.0 / 6.0,
         readout_mode="global",
+        recurrent_direction_bias=0.0,
+        reward_gated_shift=False,
+        reward_gated_shift_bias=0.0,
+        reward_gated_shift_gate="reward",
+        conduction_velocity=0.0,
+        conduction_delay_bin_microsteps=4,
+        conduction_delay_mode="geodesic",
+        input_zone_noise_multiplier=1.0,
+        noise_multiplier_zone="same_end",
+        divisive_normalization_strength=0.0,
+        divisive_normalization_radius=0.29,
+        adaptation_strength=0.0,
+        adaptation_tau=50.0,
+        reward_state_reset_strength=0.0,
+        reward_state_reset_profile="area25_linear",
+        reward_cyclic_transport_strength=0.0,
+        reward_cyclic_transport_displacement=0.5,
+        reward_cyclic_transport_mode="gaussian",
+        reward_cyclic_transport_slots=4,
         **kwargs,
     ):
         # geometry-related hyperparameters
@@ -856,6 +907,29 @@ class LineEmbeddedRNN(VanillaRNN):
             recurrent_global_local_rms_ratio
         )
         self.spatial_tau_mode = str(spatial_tau_mode)
+        self.recurrent_direction_bias = float(recurrent_direction_bias)
+        # optional conveyor-belt mechanisms (all disabled at their defaults)
+        self.reward_gated_shift = bool(reward_gated_shift)
+        self.reward_gated_shift_bias = float(reward_gated_shift_bias)
+        self.reward_gated_shift_gate = str(reward_gated_shift_gate)
+        self.conduction_velocity = float(conduction_velocity)
+        self.conduction_delay_bin_microsteps = conduction_delay_bin_microsteps
+        self.conduction_delay_mode = str(conduction_delay_mode)
+        self.input_zone_noise_multiplier = float(input_zone_noise_multiplier)
+        self.noise_multiplier_zone = str(noise_multiplier_zone)
+        self.reward_state_reset_strength = float(reward_state_reset_strength)
+        self.reward_state_reset_profile = str(reward_state_reset_profile)
+        self.reward_cyclic_transport_strength = float(reward_cyclic_transport_strength)
+        self.reward_cyclic_transport_displacement = float(
+            reward_cyclic_transport_displacement
+        )
+        self.reward_cyclic_transport_mode = str(reward_cyclic_transport_mode)
+        self.reward_cyclic_transport_slots = reward_cyclic_transport_slots
+        self.divisive_normalization_strength = float(divisive_normalization_strength)
+        self.divisive_normalization_radius = float(divisive_normalization_radius)
+        self.adaptation_strength = float(adaptation_strength)
+        self.adaptation_tau = float(adaptation_tau)
+        self._validate_optional_mechanisms()
 
         if self.recurrent_mode not in RECURRENT_MODES:
             raise ValueError(
@@ -961,6 +1035,30 @@ class LineEmbeddedRNN(VanillaRNN):
                 "persistent_geodesic_floored recurrence requires a positive, "
                 f"finite line_decay, got {self.line_decay!r}"
             )
+        if (
+            not np.isfinite(self.recurrent_direction_bias)
+            or not -1.0 < self.recurrent_direction_bias < 1.0
+        ):
+            raise ValueError(
+                "recurrent_direction_bias must be finite and strictly inside "
+                f"(-1, 1), got {self.recurrent_direction_bias!r}"
+            )
+        if (
+            self.recurrent_mode != DIRECTIONAL_RECURRENT_MODE
+            and self.recurrent_direction_bias != 0.0
+        ):
+            raise ValueError(
+                "recurrent_direction_bias is only used by "
+                f"{DIRECTIONAL_RECURRENT_MODE} recurrence"
+            )
+        if (
+            self.recurrent_mode == DIRECTIONAL_RECURRENT_MODE
+            and (not np.isfinite(self.line_decay) or self.line_decay <= 0.0)
+        ):
+            raise ValueError(
+                f"{DIRECTIONAL_RECURRENT_MODE} recurrence requires a positive, "
+                f"finite line_decay, got {self.line_decay!r}"
+            )
 
         # local input/ output options
         self.localize_loc_input = localize_loc_input
@@ -990,11 +1088,13 @@ class LineEmbeddedRNN(VanillaRNN):
         basename = super(VanillaRNN, self).name
         recurrence_str = self._recurrent_name_suffix()
         spatial_tau_str = self._spatial_tau_name_suffix()
+        mechanism_str = self._mechanism_name_suffix()
         return (
             f"{basename}/N{self.Nrec}_{nonlin_str}"
             f"_line_ld{self.line_decay}_dr{self.dist_reg}"
             f"{recurrence_str}"
             f"{spatial_tau_str}"
+            f"{mechanism_str}"
             f"_lfrac{self.local_fraction}"
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
@@ -1019,6 +1119,9 @@ class LineEmbeddedRNN(VanillaRNN):
             if recurrent_mode == BRANCH_NORMALIZED_RECURRENT_MODE:
                 ratio = getattr(self, "recurrent_global_local_rms_ratio", 0.0)
                 suffix += f"_rglr{ratio}"
+        elif recurrent_mode == DIRECTIONAL_RECURRENT_MODE:
+            bias = getattr(self, "recurrent_direction_bias", 0.0)
+            suffix += f"_rdb{bias}"
         return suffix
 
     def _spatial_tau_name_suffix(self):
@@ -1026,6 +1129,588 @@ class LineEmbeddedRNN(VanillaRNN):
 
         mode = getattr(self, "spatial_tau_mode", "uniform")
         return "" if mode == "uniform" else f"_stau{mode}"
+
+    # ------------------------------------------------------------------
+    # optional conveyor-belt mechanisms
+    # ------------------------------------------------------------------
+    def _validate_optional_mechanisms(self):
+        """Validate the opt-in mechanisms and derive their enabled flags."""
+
+        bias = self.reward_gated_shift_bias
+        if not np.isfinite(bias) or not -1.0 < bias < 1.0:
+            raise ValueError(
+                "reward_gated_shift_bias must be finite and strictly inside "
+                f"(-1, 1), got {bias!r}"
+            )
+        if self.reward_gated_shift_gate not in SHIFT_GATE_MODES:
+            raise ValueError(
+                f"reward_gated_shift_gate must be one of {list(SHIFT_GATE_MODES)}, "
+                f"got {self.reward_gated_shift_gate!r}"
+            )
+        # The master switch enables the phasic channel; the bias only sets its
+        # spatial anisotropy (0 = symmetric, undirected gated kernel).
+        self.reward_gated_shift_enabled = bool(self.reward_gated_shift)
+        if not self.reward_gated_shift_enabled and (
+            bias != 0.0 or self.reward_gated_shift_gate != "reward"
+        ):
+            raise ValueError(
+                "reward_gated_shift_bias and reward_gated_shift_gate are only "
+                "used when reward_gated_shift is enabled"
+            )
+        if (
+            self.reward_gated_shift_enabled
+            and self.recurrent_mode not in KERNEL_ONLY_PERSISTENT_RECURRENT_MODES
+        ):
+            raise ValueError(
+                "reward_gated_shift requires a kernel-only persistent "
+                f"recurrent_mode {list(KERNEL_ONLY_PERSISTENT_RECURRENT_MODES)}, "
+                f"got {self.recurrent_mode!r}"
+            )
+
+        velocity = self.conduction_velocity
+        if not np.isfinite(velocity) or velocity < 0.0:
+            raise ValueError(
+                "conduction_velocity must be finite and non-negative (0 disables "
+                f"conduction delays), got {velocity!r}"
+            )
+        bins = self.conduction_delay_bin_microsteps
+        if (
+            not isinstance(bins, (int, np.integer))
+            or isinstance(bins, (bool, np.bool_))
+            or int(bins) < 1
+        ):
+            raise ValueError(
+                "conduction_delay_bin_microsteps must be a positive integer, "
+                f"got {bins!r}"
+            )
+        self.conduction_delay_bin_microsteps = int(bins)
+        if self.conduction_delay_mode not in CONDUCTION_DELAY_MODES:
+            raise ValueError(
+                "conduction_delay_mode must be one of "
+                f"{list(CONDUCTION_DELAY_MODES)}, got {self.conduction_delay_mode!r}"
+            )
+        self.conduction_delays_enabled = velocity > 0.0
+
+        multiplier = self.input_zone_noise_multiplier
+        if not np.isfinite(multiplier) or multiplier <= 0.0:
+            raise ValueError(
+                "input_zone_noise_multiplier must be finite and positive "
+                f"(1 disables it), got {multiplier!r}"
+            )
+        if self.noise_multiplier_zone not in NOISE_MULTIPLIER_ZONES:
+            raise ValueError(
+                "noise_multiplier_zone must be one of "
+                f"{list(NOISE_MULTIPLIER_ZONES)}, got {self.noise_multiplier_zone!r}"
+            )
+        self.noise_multiplier_enabled = multiplier != 1.0
+
+        strength = self.divisive_normalization_strength
+        if not np.isfinite(strength) or strength < 0.0:
+            raise ValueError(
+                "divisive_normalization_strength must be finite and non-negative "
+                f"(0 disables it), got {strength!r}"
+            )
+        if not np.isfinite(self.divisive_normalization_radius):
+            raise ValueError(
+                "divisive_normalization_radius must be finite (<= 0 pools over "
+                f"the whole sheet), got {self.divisive_normalization_radius!r}"
+            )
+        self.divisive_normalization_enabled = strength > 0.0
+
+        adaptation = self.adaptation_strength
+        if not np.isfinite(adaptation) or adaptation < 0.0:
+            raise ValueError(
+                "adaptation_strength must be finite and non-negative (0 disables "
+                f"spike-frequency adaptation), got {adaptation!r}"
+            )
+        if not np.isfinite(self.adaptation_tau) or self.adaptation_tau < 1.0:
+            raise ValueError(
+                "adaptation_tau must be a finite number of microsteps >= 1, "
+                f"got {self.adaptation_tau!r}"
+            )
+        self.adaptation_enabled = adaptation > 0.0
+
+        reset_strength = self.reward_state_reset_strength
+        if not np.isfinite(reset_strength) or not 0.0 <= reset_strength <= 1.0:
+            raise ValueError(
+                "reward_state_reset_strength must be finite and within [0, 1] "
+                f"(0 disables the reward-locked reset), got {reset_strength!r}"
+            )
+        if self.reward_state_reset_profile not in REWARD_STATE_RESET_PROFILES:
+            raise ValueError(
+                "reward_state_reset_profile must be one of "
+                f"{list(REWARD_STATE_RESET_PROFILES)}, "
+                f"got {self.reward_state_reset_profile!r}"
+            )
+        self.reward_state_reset_enabled = reset_strength > 0.0
+
+        transport_strength = self.reward_cyclic_transport_strength
+        if not np.isfinite(transport_strength) or not 0.0 <= transport_strength <= 1.0:
+            raise ValueError(
+                "reward_cyclic_transport_strength must be finite and within [0, 1] "
+                "(0 disables the reward-clocked transport), "
+                f"got {transport_strength!r}"
+            )
+        displacement = self.reward_cyclic_transport_displacement
+        if not np.isfinite(displacement) or displacement <= 0.0:
+            raise ValueError(
+                "reward_cyclic_transport_displacement must be a finite positive "
+                f"number of normalized geodesic units, got {displacement!r}"
+            )
+        self.reward_cyclic_transport_enabled = transport_strength > 0.0
+        # Gaussian is the historical implementation. New companions are inert
+        # when the master is off, including for old whole-object checkpoints.
+        self.h2_protected_cycle_enabled = (
+            self.reward_cyclic_transport_enabled
+            and self.reward_cyclic_transport_mode == "protected_cycle"
+        )
+        if self.reward_cyclic_transport_enabled:
+            if self.reward_cyclic_transport_mode not in ("gaussian", "protected_cycle"):
+                raise ValueError("reward_cyclic_transport_mode must be gaussian or protected_cycle")
+            if self.h2_protected_cycle_enabled:
+                if transport_strength != 1.0:
+                    raise ValueError("protected_cycle requires transport strength 1 (or master 0 to disable); fractional mixing is not content-preserving")
+                slots = self.reward_cyclic_transport_slots
+                if isinstance(slots, bool) or not isinstance(slots, (int, np.integer)) or slots < 2:
+                    raise ValueError("protected_cycle slots must be an integer >= 2")
+                incompatible = (
+                    self.reward_state_reset_enabled or self.conduction_delays_enabled
+                    or self.reward_gated_shift_enabled or self.noise_multiplier_enabled
+                    or self.adaptation_enabled or self.divisive_normalization_enabled
+                    or self.spatial_tau_mode != "uniform"
+                )
+                if incompatible:
+                    raise ValueError("protected_cycle cannot be combined with reset, delays, shift, noise profiles, adaptation, normalization, or nonuniform tau")
+
+    def _mechanism_name_suffix(self):
+        """Identify enabled opt-in mechanisms without changing legacy names."""
+
+        parts = []
+        if getattr(self, "reward_gated_shift_enabled", False):
+            gate = self.reward_gated_shift_gate
+            parts.append(
+                f"_shift_b{self.reward_gated_shift_bias}"
+                + ("" if gate == "reward" else f"_{gate}")
+            )
+        if getattr(self, "conduction_delays_enabled", False):
+            mode = self.conduction_delay_mode
+            parts.append(
+                f"_cv{self.conduction_velocity}_cb{self.conduction_delay_bin_microsteps}"
+                + ("" if mode == "geodesic" else f"_{mode}")
+            )
+        if getattr(self, "noise_multiplier_enabled", False):
+            zone = self.noise_multiplier_zone
+            parts.append(
+                f"_pnz{self.input_zone_noise_multiplier}"
+                + ("" if zone == "same_end" else f"_{zone}")
+            )
+        if getattr(self, "divisive_normalization_enabled", False):
+            parts.append(
+                f"_dvn{self.divisive_normalization_strength}"
+                f"_r{self.divisive_normalization_radius}"
+            )
+        if getattr(self, "adaptation_enabled", False):
+            parts.append(f"_sfa{self.adaptation_strength}_ta{self.adaptation_tau}")
+        if getattr(self, "reward_state_reset_enabled", False):
+            profile = self.reward_state_reset_profile
+            parts.append(
+                f"_rsr{self.reward_state_reset_strength}"
+                + ("" if profile == "area25_linear" else "_reversed")
+            )
+        if getattr(self, "reward_cyclic_transport_enabled", False):
+            if getattr(self, "h2_protected_cycle_enabled", False):
+                parts.append(f"_rct{self.reward_cyclic_transport_strength}_protected_cycle_s{self.reward_cyclic_transport_slots}")
+            else:
+                parts.append(
+                    f"_rct{self.reward_cyclic_transport_strength}"
+                    f"_d{self.reward_cyclic_transport_displacement}"
+                )
+        return "".join(parts)
+
+    def _dedicated_generator(self, offset):
+        """Return a generator that leaves the shared initialization RNG intact."""
+
+        max_seed = (1 << 63) - 1
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int((int(torch.initial_seed()) + offset) % max_seed))
+        return generator
+
+    def _initialise_optional_mechanisms(self, locality):
+        """Build the buffers/parameters of every enabled opt-in mechanism.
+
+        Called at the very end of ``initialise_weights``.  Nothing here touches
+        the process-wide RNG (a dedicated generator draws the shift latent),
+        so every mechanism can be added to a model without changing the
+        initialization of any shared parameter.
+        """
+
+        if getattr(self, "reward_gated_shift_enabled", False):
+            kernel, scale = self._directional_geodesic_kernel(
+                locality, bias=self.reward_gated_shift_bias
+            )
+            self.reward_gated_shift_kernel_rms_scale = scale
+            self.register_buffer("reward_gated_shift_kernel", kernel)
+            generator = self._dedicated_generator(_SHIFT_RECURRENT_SEED_OFFSET)
+            latent = (
+                self.line_init_scale
+                * torch.randn(
+                    self.Nrec,
+                    self.Nrec,
+                    generator=generator,
+                    dtype=locality.dtype,
+                )
+                / np.sqrt(self.Nrec)
+            )
+            self.Vrec_shift = nn.Parameter(latent, requires_grad=True)
+            inds = self.env.obs_inds()
+            if self.reward_gated_shift_gate == "reward":
+                if "reward_event" not in inds:
+                    raise ValueError(
+                        "reward_gated_shift_gate='reward' requires an environment "
+                        "with a 'reward_event' observation group"
+                    )
+                channels = np.asarray(inds["reward_event"], dtype=np.int64).reshape(-1)
+            else:
+                phase_names = getattr(self.env, "phase_names", None)
+                if "phase" not in inds or phase_names is None:
+                    raise ValueError(
+                        "reward_gated_shift_gate='navigation' requires an "
+                        "environment with a 'phase' group and phase_names"
+                    )
+                phase_channels = np.asarray(inds["phase"], dtype=np.int64).reshape(-1)
+                channels = phase_channels[[list(phase_names).index("NAVIGATION")]]
+            self.register_buffer(
+                "reward_gated_shift_gate_channels",
+                torch.as_tensor(channels, dtype=torch.long),
+            )
+
+        if getattr(self, "conduction_delays_enabled", False):
+            lag = torch.round(self.distance_matrix / self.conduction_velocity).to(
+                torch.long
+            )
+            if self.conduction_delay_mode == "shuffled":
+                # Same multiset of pairwise lags, same symmetry, no relation to
+                # the geodesic kernel: the topography control.
+                generator = self._dedicated_generator(_CONDUCTION_SHUFFLE_SEED_OFFSET)
+                permutation = torch.randperm(self.Nrec, generator=generator)
+                lag = lag[permutation][:, permutation]
+            width = self.conduction_delay_bin_microsteps
+            bin_index = torch.div(lag, width, rounding_mode="floor")
+            unique_bins = torch.unique(bin_index)
+            self.register_buffer("conduction_delay_bin_index", bin_index)
+            self.register_buffer("conduction_delay_lags", unique_bins * width)
+            self.register_buffer(
+                "_conduction_delay_masks",
+                torch.stack(
+                    [(bin_index == value).to(locality.dtype) for value in unique_bins]
+                ),
+                persistent=False,
+            )
+            self.conduction_delay_max_lag = int((unique_bins.max() * width).item())
+            self._r_history = []
+
+        if getattr(self, "noise_multiplier_enabled", False):
+            zone = self.noise_multiplier_zone
+            if zone in GRADED_NOISE_MULTIPLIER_ZONES:
+                # graded profile: linear in each unit's normalized geodesic
+                # distance to the Area-25 seed.  ``gradient`` places the full
+                # multiplier at the seed and exactly 1 at the farthest unit;
+                # ``reversed_gradient`` is the mirror-image polarity control.
+                try:
+                    anchor_distance = self._anchor_axis_distance()
+                except ValueError as error:
+                    raise ValueError(
+                        f"noise_multiplier_zone={zone!r} requires a cortical "
+                        "embedding with fixed anatomical anchor_unit_indices.npy"
+                    ) from error
+                fraction = anchor_distance / anchor_distance.max()
+                if zone == "gradient":
+                    fraction = 1.0 - fraction
+                zone_mask = fraction.to(locality.dtype)
+            elif zone == "global":
+                zone_mask = torch.ones(self.Nrec, dtype=locality.dtype)
+            elif zone == "same_end":
+                zone_mask = self.same_end_unit_mask.to(locality.dtype)
+            else:
+                zone_mask = self.opposite_end_unit_mask.to(locality.dtype)
+            self.register_buffer(
+                "recurrent_noise_scale_per_unit",
+                1.0 + (self.input_zone_noise_multiplier - 1.0) * zone_mask,
+            )
+
+        if getattr(self, "divisive_normalization_enabled", False):
+            radius = self.divisive_normalization_radius
+            if radius > 0.0:
+                pool = torch.exp(-self.distance_matrix / radius)
+            else:
+                pool = torch.ones_like(self.distance_matrix)
+            pool = pool / pool.sum(dim=1, keepdim=True)
+            self.register_buffer("divisive_pool_kernel", pool.detach().clone())
+
+        reset_enabled = getattr(self, "reward_state_reset_enabled", False)
+        transport_enabled = getattr(self, "reward_cyclic_transport_enabled", False)
+        if reset_enabled or transport_enabled:
+            inds = self.env.obs_inds()
+            if "reward_event" not in inds:
+                raise ValueError(
+                    "reward_state_reset and reward_cyclic_transport require an "
+                    "environment with a 'reward_event' observation group"
+                )
+            channels = np.asarray(inds["reward_event"], dtype=np.int64).reshape(-1)
+            self.register_buffer(
+                "reward_event_gate_channels",
+                torch.as_tensor(channels, dtype=torch.long),
+            )
+            try:
+                anchor_distance = self._anchor_axis_distance()
+            except ValueError as error:
+                raise ValueError(
+                    "reward_state_reset and reward_cyclic_transport require a "
+                    "cortical embedding with fixed anatomical "
+                    "anchor_unit_indices.npy"
+                ) from error
+            span = anchor_distance.max() - anchor_distance.min()
+            if not torch.isfinite(span) or span <= 0.0:
+                raise ValueError(
+                    "reward-locked mechanisms require units at distinct "
+                    "normalized seed distances"
+                )
+        if reset_enabled:
+            # H1 profile: 1 at the unit nearest the Area-25 seed, 0 at the
+            # farthest unit, linear in normalized seed distance in between
+            # (reversed: the mirror image).  factor_i = 1 - strength * p_i.
+            fraction = (anchor_distance - anchor_distance.min()) / span
+            profile = (
+                1.0 - fraction
+                if self.reward_state_reset_profile == "area25_linear"
+                else fraction
+            )
+            self.register_buffer(
+                "reward_state_reset_profile_per_unit", profile.to(locality.dtype)
+            )
+            self.register_buffer(
+                "reward_state_reset_factor",
+                (1.0 - self.reward_state_reset_strength * profile).to(locality.dtype),
+            )
+        if transport_enabled:
+            if getattr(self, "h2_protected_cycle_enabled", False):
+                self._initialise_h2_protected_cycle(anchor_distance)
+            else:
+                self.register_buffer(
+                    "reward_cyclic_transport_operator",
+                    self._cyclic_transport_operator(anchor_distance).to(locality.dtype),
+                )
+
+    def _initialise_h2_protected_cycle(self, anchor_distance):
+        """H2-only exact cyclic access; never uses goal labels or target state.
+
+        Equal-capacity banks (the unchanged near port, then anatomical ranks)
+        impose serial memory positions.
+        Bijective geodesic lane matching preserves each whole content vector,
+        including at the seam. This is not the old Gaussian resampler.
+        """
+        from scipy.optimize import linear_sum_assignment
+
+        slots = int(self.reward_cyclic_transport_slots)
+        if self.Nrec % slots:
+            raise ValueError("protected_cycle requires Nrec divisible by slots")
+        width = self.Nrec // slots
+        front = torch.where(self.same_end_unit_mask.bool())[0]
+        if self.readout_mode != "same_end" or len(front) != width:
+            raise ValueError("protected_cycle requires same_end readout and local_fraction = 1 / slots")
+        inds = self.env.obs_inds()
+        if not all(key in inds for key in ("instruction_location", "current_location", "phase")):
+            raise ValueError("protected_cycle requires ABCD instruction/current-location/phase observations")
+        if getattr(self.env, "instruction_routing", "same_end") != "opposite":
+            raise ValueError("protected_cycle requires instruction_routing='opposite'")
+        current = torch.as_tensor(inds["current_location"], dtype=torch.long)
+        recipients = torch.any(self.mask_input[:, current] != 0, dim=1)
+        if not torch.equal(recipients, self.same_end_unit_mask.bool()):
+            raise ValueError("protected_cycle requires current-location input restricted to the same_end bank")
+        names = tuple(self.env.phase_names)
+        if not all(name in names for name in ("INSTRUCTION", "NAVIGATION", "REWARD")):
+            raise ValueError("protected_cycle requires the ABCD public phase channels")
+
+        axis = anchor_distance.detach().cpu().numpy()
+        order = np.lexsort((np.arange(self.Nrec), axis))
+        # The established near port is selected by distance to the *nearest*
+        # seed vertex, not the mean-seed axis. Do not redefine that port.
+        front_np = front.detach().cpu().numpy()
+        is_front = np.isin(order, front_np)
+        order = np.concatenate((order[is_front], order[~is_front]))
+        banks = order.reshape(slots, width).copy()
+        distance = self.distance_matrix.detach().cpu().numpy()
+        for slot in range(1, slots):
+            cost = distance[np.ix_(banks[slot - 1], banks[slot])].copy()
+            # Every non-wrap lane must advance inward along the anatomical
+            # axis, even where the fixed near port overlaps the next bank.
+            cost[axis[banks[slot]][None, :] < axis[banks[slot - 1]][:, None]] = np.inf
+            try:
+                rows, columns = linear_sum_assignment(cost)
+            except ValueError as error:
+                raise ValueError("protected_cycle cannot match monotonic lanes without changing the existing input port") from error
+            assert np.array_equal(rows, np.arange(width))
+            banks[slot] = banks[slot, columns]
+        bank_indices = torch.as_tensor(banks.copy(), dtype=torch.long)
+        flat = bank_indices.reshape(-1)
+        permutation = torch.empty(self.Nrec, dtype=torch.long)
+        permutation[flat] = bank_indices.roll(-1, dims=0).reshape(-1)
+        self.register_buffer("h2_bank_indices", bank_indices)
+        self.register_buffer("h2_bank_inverse", torch.argsort(flat))
+        self.register_buffer("h2_permutation", permutation)
+        self.register_buffer(
+            "reward_cyclic_transport_operator",
+            torch.eye(self.Nrec, dtype=self.distance_matrix.dtype)[permutation],
+        )
+        phase_channels = torch.as_tensor(inds["phase"], dtype=torch.long)
+        self.register_buffer("h2_phase_channels", phase_channels[
+            torch.as_tensor([names.index(name) for name in ("INSTRUCTION", "NAVIGATION", "REWARD")])
+        ])
+        context = torch.zeros(self.Nin, dtype=self.distance_matrix.dtype)
+        for group in ("phase", "reward_event", "execution_rule"):
+            if group in inds:
+                context[torch.as_tensor(inds[group], dtype=torch.long)] = 1.0
+        current_mask = torch.zeros_like(context)
+        current_mask[current] = 1.0
+        self.register_buffer("h2_context_channel_mask", context)
+        self.register_buffer("h2_current_channel_mask", current_mask)
+
+    def h2_reader_lane_weight(self):
+        """Shared within-bank reader; the dense base matrix is the loader."""
+        if not getattr(self, "h2_protected_cycle_enabled", False):
+            raise RuntimeError("H2 reader weights exist only for protected_cycle")
+        front = self.h2_bank_indices[0]
+        return self.effective_recurrent_weight().index_select(0, front).index_select(1, front)
+
+    def h2_reader_recurrent_weight(self):
+        """Full physical-coordinate reader matrix for H2 diagnostics only."""
+        block = self.h2_reader_lane_weight()
+        grouped = torch.block_diag(*([block] * int(self.reward_cyclic_transport_slots)))
+        inverse = self.h2_bank_inverse
+        return grouped.index_select(0, inverse).index_select(1, inverse)
+
+    def _h2_prepare_read(self, observation):
+        """Freeze instruction-loaded content, then hold/permute it exactly.
+
+        Only publicly observable phase/reward channels control the operation.
+        The auxiliary per-neuron memory is noiseless; rec_noise still acts on
+        the loader/working reader. No working-state history bypasses the queue.
+        """
+        phase = observation.index_select(1, self.h2_phase_channels)
+        instruction = phase[:, 0] > 0
+        reading = (phase[:, 1] > 0) | (phase[:, 2] > 0)
+        self.h2_memory_loaded = self.h2_memory_loaded & ~instruction
+        capture = reading & ~self.h2_memory_loaded
+        self.h2_memory = torch.where(capture[:, None, None], self.z, self.h2_memory)
+        self.h2_memory_loaded = self.h2_memory_loaded | capture
+        reward = observation.index_select(1, self.reward_event_gate_channels).sum(1) > 0
+        advance = reading & reward
+        self.h2_memory = torch.where(
+            advance[:, None, None],
+            self.h2_memory.index_select(1, self.h2_permutation),
+            self.h2_memory,
+        )
+        self.z = torch.where(reading[:, None, None], self.h2_memory, self.z)
+        self.r = self.phi(self.z)
+        return reading
+
+    def _h2_reader_drive(self, observation):
+        """A tied feature basis at every bank; sensory location stays ventral."""
+        banks = self.h2_bank_indices
+        front = banks[0]
+        rates = self.r[:, banks, :]
+        recurrent = self.h2_reader_lane_weight() @ rates
+        win = (self.Win * self.mask_input).index_select(0, front)
+        context = win @ (observation * self.h2_context_channel_mask)[..., None]
+        current = win @ (observation * self.h2_current_channel_mask)[..., None]
+        # Context is global; only the reader at the existing near port sees location.
+        first = torch.arange(banks.shape[0], device=observation.device) == 0
+        feedforward = context[:, None] + first[None, :, None, None] * current[:, None]
+        bias = self.brec.index_select(0, front).expand(banks.shape[0], -1, -1)
+        inverse = self.h2_bank_inverse
+        return (
+            recurrent.flatten(1, 2).index_select(1, inverse),
+            feedforward.flatten(1, 2).index_select(1, inverse),
+            bias.flatten(0, 1).index_select(0, inverse),
+        )
+
+    def _cyclic_transport_operator(self, anchor_distance):
+        """Fixed, content-agnostic advection of the state field toward the seed.
+
+        Row ``i`` (destination) interpolates the recurrent state at the point
+        ``displacement`` farther from the Area-25 seed along the geodesic: it
+        weights sources ``j`` by a Gaussian (width ``displacement / 2``) in
+        both the geodesic distance ``D_ij - displacement`` and the seed-distance
+        offset ``(a_j - a_i) - displacement``, so the sampled point lies straight
+        away from the seed.  The width is ``displacement / 3``: on the N480
+        embedding that is 0.17 normalized units, about 2.4 median unit
+        spacings, which resamples without aliasing while keeping roughly half
+        of a narrow bump's peak per event (``displacement / 2`` keeps a third).  Destinations whose sampling point would lie beyond
+        the farthest unit (``a_i + displacement > a_max``) wrap: they sample the
+        ventral edge at the cyclic offset ``a_j + L - a_i``, with
+        ``L = a_max - a_min``, using seed distance alone because the two sheet
+        edges have no lateral correspondence.  Rows are normalized to sum to
+        one, so the operator resamples (amplitude-preserving) rather than
+        re-weights, contains no learned parameter, and applies the identical
+        map to whatever content the network stores.
+        """
+
+        distance = self.distance_matrix.to(torch.float64)
+        axis = anchor_distance.to(torch.float64)
+        displacement = float(self.reward_cyclic_transport_displacement)
+        cycle_length = float(axis.max() - axis.min())
+        if displacement >= cycle_length:
+            raise ValueError(
+                "reward_cyclic_transport_displacement must be smaller than the "
+                f"seed-distance extent of the sheet ({cycle_length:.4f} normalized "
+                f"units), got {displacement!r}"
+            )
+        width = displacement / 3.0
+        offset = axis[None, :] - axis[:, None]  # a_j - a_i for W[i, j]
+        gaussian = lambda value: torch.exp(-(value.square()) / (2.0 * width**2))
+        local = gaussian(offset - displacement) * gaussian(distance - displacement)
+        wrapped = gaussian(offset + cycle_length - displacement)
+        # a destination wraps when its sampling point lies beyond the farthest
+        # unit; the small tolerance keeps a point that coincides with the far
+        # edge (up to float32 rounding of the seed distances) on the local side
+        wraps = (axis + displacement) > axis.max() + 1e-6 * cycle_length
+        kernel = torch.where(wraps[:, None], wrapped, local)
+        row_sums = kernel.sum(dim=1, keepdim=True)
+        if not torch.all(row_sums > 0.0):
+            raise ValueError("reward_cyclic_transport operator has an empty row")
+        self.reward_cyclic_transport_cycle_length = cycle_length
+        self.reward_cyclic_transport_width = width
+        return kernel / row_sums
+
+    def _lagged_rate(self, lag):
+        """Return the firing rate ``lag`` microsteps ago (zeros before block start)."""
+
+        index = len(self._r_history) - 1 - int(lag)
+        if index < 0:
+            return torch.zeros_like(self.r)
+        return self._r_history[index]
+
+    def _recurrent_drive(self, weight):
+        """Apply a recurrent matrix to the (optionally delayed) firing rates."""
+
+        if not getattr(self, "conduction_delays_enabled", False):
+            return weight @ self.r
+        drive = None
+        for mask, lag in zip(self._conduction_delay_masks, self.conduction_delay_lags):
+            term = (weight * mask) @ self._lagged_rate(int(lag))
+            drive = term if drive is None else drive + term
+        return drive
+
+    def reset(self):
+        super().reset()
+        if getattr(self, "conduction_delays_enabled", False):
+            self._r_history = [self.r]
+        if getattr(self, "adaptation_enabled", False):
+            # slow adaptation current starts at zero for every block
+            self.adaptation = torch.zeros_like(self.z)
+        if getattr(self, "h2_protected_cycle_enabled", False):
+            self.h2_memory = torch.zeros_like(self.z)
+            self.h2_memory_loaded = torch.zeros(self.z.shape[0], dtype=torch.bool, device=self.z.device)
 
     def _initialise_spatial_tau_profile(self):
         """Create the fixed per-unit tau profile for the cortical experiment.
@@ -1135,6 +1820,10 @@ class LineEmbeddedRNN(VanillaRNN):
         elif recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
             recurrent_kernel = locality.detach().clone()
             kernel_rms_scale = 1.0
+        elif recurrent_mode == DIRECTIONAL_RECURRENT_MODE:
+            recurrent_kernel, kernel_rms_scale = self._directional_geodesic_kernel(
+                locality
+            )
         else:  # pragma: no cover - guarded by constructor validation
             raise ValueError(f"Unknown recurrent_mode: {recurrent_mode!r}")
 
@@ -1150,6 +1839,69 @@ class LineEmbeddedRNN(VanillaRNN):
     @staticmethod
     def _matrix_rms(matrix):
         return matrix.square().mean().sqrt()
+
+    def _anchor_axis_distance(self):
+        """Return each unit's mean normalized geodesic distance to the seed.
+
+        This is the same ventral-to-dorsal axis used by the spatial-tau
+        profile: the fixed anatomical Area-25-facing embedding seed defines
+        "near".  Only the cortical model supplies that seed.
+        """
+
+        anchor_units = getattr(self, "anatomical_anchor_unit_indices", None)
+        if anchor_units is None or len(anchor_units) == 0:
+            raise ValueError(
+                f"{DIRECTIONAL_RECURRENT_MODE} recurrence requires a cortical "
+                "embedding with fixed anatomical anchor_unit_indices.npy"
+            )
+        anchor_units = torch.as_tensor(
+            anchor_units,
+            dtype=torch.long,
+            device=self.distance_matrix.device,
+        )
+        return self.distance_matrix[:, anchor_units].mean(dim=1)
+
+    def _directional_geodesic_kernel(self, locality, bias=None):
+        """Bias the symmetric geodesic kernel along the Area-25-distance axis.
+
+        For a connection from unit ``j`` to unit ``i`` (``W[i, j]``), the
+        radial direction cosine is ``c_ij = (a_j - a_i) / D_ij``, where ``a``
+        is the mean geodesic distance to the anatomical seed.  By the triangle
+        inequality ``|c_ij| <= 1``; it is +1 for a connection pointing straight
+        from far (dorsal) to near (ventral) and -1 for the reverse.  The kernel
+        is ``exp(-D / line_decay) * (1 + bias * c)``, rescaled so its RMS equals
+        the symmetric kernel's RMS.  A positive bias therefore strengthens
+        dorsal-to-ventral transmission and weakens ventral-to-dorsal
+        transmission by the same factor, without changing total recurrent
+        strength; a negative bias is the exact polarity control, and zero
+        reproduces ``persistent_geodesic`` bit-for-bit.
+        """
+
+        bias = float(self.recurrent_direction_bias if bias is None else bias)
+        if bias == 0.0:
+            return locality.detach().clone(), 1.0
+
+        if hasattr(self, "recurrent_direction_cosine"):
+            direction_cosine = self.recurrent_direction_cosine
+        else:
+            axis = self._anchor_axis_distance()
+            radial = axis[None, :] - axis[:, None]
+            separation = self.distance_matrix.clamp_min(
+                torch.finfo(self.distance_matrix.dtype).tiny
+            )
+            direction_cosine = (radial / separation).clamp(-1.0, 1.0)
+            direction_cosine = direction_cosine.masked_fill(
+                torch.eye(self.Nrec, dtype=torch.bool, device=locality.device), 0.0
+            )
+            self.register_buffer(
+                "recurrent_direction_cosine", direction_cosine.detach().clone()
+            )
+        directional = locality * (1.0 + bias * direction_cosine)
+        rms_scale = torch.sqrt(
+            locality.square().mean() / directional.square().mean()
+        )
+        kernel = (rms_scale * directional).detach().clone()
+        return kernel, float(rms_scale.detach().cpu())
 
     def _initialise_lowrank_global_branch(self, locality, raw_recurrent):
         """Initialize a separately measurable persistent local/global split.
@@ -1342,15 +2094,16 @@ class LineEmbeddedRNN(VanillaRNN):
         return global_
 
     def effective_recurrent_weight(self):
-        """Return the matrix actually used by every recurrent update."""
+        """Base recurrent matrix (H2 protected mode: instruction loader).
+
+        All other modes use it at every step. Protected H2's execution-phase
+        matrix is separately exposed by h2_reader_recurrent_weight().
+        """
 
         recurrent_mode = getattr(self, "recurrent_mode", "legacy")
         if recurrent_mode == "legacy":
             return self.Wrec
-        if recurrent_mode in {
-            "persistent_geodesic",
-            "persistent_geodesic_floored",
-        }:
+        if recurrent_mode in KERNEL_ONLY_PERSISTENT_RECURRENT_MODES:
             return self.recurrent_kernel * self.Vrec
         if recurrent_mode in LOWRANK_GLOBAL_RECURRENT_MODES:
             return self.local_recurrent_weight() + self.global_recurrent_weight()
@@ -1585,6 +2338,9 @@ class LineEmbeddedRNN(VanillaRNN):
         # build input routing masks after Win/Nin/Nrec are known
         self._build_input_masks()
 
+        # opt-in conveyor-belt mechanisms (no-op and RNG-free when disabled)
+        self._initialise_optional_mechanisms(locality)
+
         # output layer stays exactly like VanillaRNN
         if self.nonlin_output:
             self.Wout1 = nn.Parameter(
@@ -1620,6 +2376,9 @@ class LineEmbeddedRNN(VanillaRNN):
         """
 
         batch = observation.shape[0]
+        protected_cycle = getattr(self, "h2_protected_cycle_enabled", False)
+        if protected_cycle:
+            h2_reading = self._h2_prepare_read(observation)[:, None, None]
 
         network_iters = (
             self.iters_per_action
@@ -1628,11 +2387,45 @@ class LineEmbeddedRNN(VanillaRNN):
         )
         for iter_ in range(network_iters):
             rec_noise = torch.randn(batch, self.Nrec, 1, device=self.z0.device) * self.rec_noise
+            if getattr(self, "noise_multiplier_enabled", False):
+                # opt-in port-degradation gradient: same draw, zone-scaled
+                rec_noise = rec_noise * self.recurrent_noise_scale_per_unit[None, :, None]
 
             # Apply the validated combined routing mask. Whole-object legacy
             # checkpoints created before generic routing have the three legacy
             # masks but no ``mask_input`` buffer, so retain a read-only fallback.
             obs_col = observation[..., None]  # (batch, Nin, 1)
+            reset_enabled = getattr(self, "reward_state_reset_enabled", False)
+            transport_enabled = (
+                getattr(self, "reward_cyclic_transport_enabled", False)
+                and not protected_cycle
+            )
+            if iter_ == 0 and (reset_enabled or transport_enabled):
+                # Reward-locked events act exactly once per reward-dwell
+                # environment step (the first microstep), on the state carried
+                # into the dwell; the gate is the reward_event channel, so
+                # navigation and instruction steps are untouched (gate = 0).
+                gate = obs_col[:, self.reward_event_gate_channels, :].sum(
+                    dim=1, keepdim=True
+                )
+                if reset_enabled:
+                    # H1: z_i <- (1 - strength * profile_i) z_i
+                    self.z = self.z * (
+                        1.0 - gate * (1.0 - self.reward_state_reset_factor)[None, :, None]
+                    )
+                if transport_enabled:
+                    # H2: z <- (1 - g) z + g T z with the fixed transport T
+                    transported = self.reward_cyclic_transport_operator @ self.z
+                    self.z = self.z + gate * self.reward_cyclic_transport_strength * (
+                        transported - self.z
+                    )
+                self.r = self.phi(self.z)
+                if getattr(self, "divisive_normalization_enabled", False):
+                    pooled = self.divisive_pool_kernel @ self.r
+                    self.r = self.r / (1.0 + self.divisive_normalization_strength * pooled)
+                if getattr(self, "conduction_delays_enabled", False):
+                    # lag 0 must see the post-event rates
+                    self._r_history[-1] = self.r
             if hasattr(self, "mask_input"):
                 input_mask = self.mask_input
             else:
@@ -1642,23 +2435,61 @@ class LineEmbeddedRNN(VanillaRNN):
             # Deliberately resolve the effective matrix inside every microstep.
             # Besides stating the persistent-kernel contract directly, this
             # preserves the established persistent_geodesic autograd graph and
-            # therefore its numerical training trajectory.
-            rec_inp = self.effective_recurrent_weight() @ self.r
+            # therefore its numerical training trajectory.  Without conduction
+            # delays ``_recurrent_drive`` is literally ``W @ self.r``.
+            rec_inp = self._recurrent_drive(self.effective_recurrent_weight())
+            recurrent_bias = self.brec
+            if protected_cycle:
+                reader_rec, reader_ff, reader_bias = self._h2_reader_drive(observation)
+                rec_inp = torch.where(h2_reading, reader_rec, rec_inp)
+                ff_inp = torch.where(h2_reading, reader_ff, ff_inp)
+                recurrent_bias = torch.where(h2_reading, reader_bias, self.brec)
+
+            if getattr(self, "reward_gated_shift_enabled", False):
+                # opt-in phasic shift channel: active only while its gate
+                # channel (reward_event, or the NAVIGATION phase control) is on
+                gate = obs_col[:, self.reward_gated_shift_gate_channels, :].sum(
+                    dim=1, keepdim=True
+                )
+                rec_inp = rec_inp + gate * self._recurrent_drive(
+                    self.reward_gated_shift_kernel * self.Vrec_shift
+                )
+
+            if getattr(self, "adaptation_enabled", False):
+                # opt-in spike-frequency adaptation: a uniform, content-blind
+                # slow subtractive current that tracks each unit's own rate,
+                # folded into the recurrent drive so the established update
+                # expressions below stay literal
+                rec_inp = rec_inp - self.adaptation_strength * self.adaptation
 
             if getattr(self, "spatial_tau_mode", "uniform") == "uniform":
                 # Preserve the literal established scalar update for every
                 # existing model/configuration, including old whole objects
                 # without the new attribute.
                 self.z = (1 - 1 / self.tau) * self.z + (1 / self.tau) * (
-                    rec_inp + ff_inp + self.brec + rec_noise
+                    rec_inp + ff_inp + recurrent_bias + rec_noise
                 )
             else:
                 inverse_tau = self.tau_per_unit.reciprocal()[None, :, None]
                 self.z = (1 - inverse_tau) * self.z + inverse_tau * (
-                    rec_inp + ff_inp + self.brec + rec_noise
+                    rec_inp + ff_inp + recurrent_bias + rec_noise
                 )
 
             self.r = self.phi(self.z)
+            if getattr(self, "divisive_normalization_enabled", False):
+                # opt-in local capacity limit: divisive normalization by the
+                # geodesic-neighbourhood mean rate
+                pooled = self.divisive_pool_kernel @ self.r
+                self.r = self.r / (1.0 + self.divisive_normalization_strength * pooled)
+            if getattr(self, "conduction_delays_enabled", False):
+                self._r_history.append(self.r)
+                if len(self._r_history) > self.conduction_delay_max_lag + 1:
+                    del self._r_history[0]
+            if getattr(self, "adaptation_enabled", False):
+                inverse_adaptation_tau = 1.0 / self.adaptation_tau
+                self.adaptation = (
+                    1.0 - inverse_adaptation_tau
+                ) * self.adaptation + inverse_adaptation_tau * self.r
 
             self.rate_loss = self.rate_loss + self.calc_activity_reg(
                 torch.where(~self.env.finished)[0]
@@ -1766,6 +2597,25 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         embedding_species="human",
         embedding_seed=42,
         anchor_area_names=None,
+        recurrent_direction_bias=0.0,
+        reward_gated_shift=False,
+        reward_gated_shift_bias=0.0,
+        reward_gated_shift_gate="reward",
+        conduction_velocity=0.0,
+        conduction_delay_bin_microsteps=4,
+        conduction_delay_mode="geodesic",
+        input_zone_noise_multiplier=1.0,
+        noise_multiplier_zone="same_end",
+        divisive_normalization_strength=0.0,
+        divisive_normalization_radius=0.29,
+        adaptation_strength=0.0,
+        adaptation_tau=50.0,
+        reward_state_reset_strength=0.0,
+        reward_state_reset_profile="area25_linear",
+        reward_cyclic_transport_strength=0.0,
+        reward_cyclic_transport_displacement=0.5,
+        reward_cyclic_transport_mode="gaussian",
+        reward_cyclic_transport_slots=4,
         **kwargs,
     ):
         self.embedding_name = embedding_name
@@ -1795,6 +2645,25 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
                 recurrent_global_local_rms_ratio
             ),
             spatial_tau_mode=spatial_tau_mode,
+            recurrent_direction_bias=recurrent_direction_bias,
+            reward_gated_shift=reward_gated_shift,
+            reward_gated_shift_bias=reward_gated_shift_bias,
+            reward_gated_shift_gate=reward_gated_shift_gate,
+            conduction_velocity=conduction_velocity,
+            conduction_delay_bin_microsteps=conduction_delay_bin_microsteps,
+            conduction_delay_mode=conduction_delay_mode,
+            input_zone_noise_multiplier=input_zone_noise_multiplier,
+            noise_multiplier_zone=noise_multiplier_zone,
+            divisive_normalization_strength=divisive_normalization_strength,
+            divisive_normalization_radius=divisive_normalization_radius,
+            adaptation_strength=adaptation_strength,
+            adaptation_tau=adaptation_tau,
+            reward_state_reset_strength=reward_state_reset_strength,
+            reward_state_reset_profile=reward_state_reset_profile,
+            reward_cyclic_transport_strength=reward_cyclic_transport_strength,
+            reward_cyclic_transport_displacement=reward_cyclic_transport_displacement,
+            reward_cyclic_transport_mode=reward_cyclic_transport_mode,
+            reward_cyclic_transport_slots=reward_cyclic_transport_slots,
             localize_loc_input=localize_loc_input,
             localize_rew_input=localize_rew_input,
             localize_wall_input=localize_wall_input,
@@ -1809,6 +2678,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         basename = super(VanillaRNN, self).name
         recurrence_str = self._recurrent_name_suffix()
         spatial_tau_str = self._spatial_tau_name_suffix()
+        mechanism_str = self._mechanism_name_suffix()
 
         # if embedding has auto anchor-unit file, name the run accordingly
         if (self._embedding_dir() / "anchor_unit_indices.npy").exists():
@@ -1822,6 +2692,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             f"_ld{self.line_decay}_dr{self.dist_reg}"
             f"{recurrence_str}"
             f"{spatial_tau_str}"
+            f"{mechanism_str}"
             f"_lfrac{self.local_fraction}"
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
@@ -2049,6 +2920,9 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
 
         # re-use existing input routing
         self._build_input_masks()
+
+        # opt-in conveyor-belt mechanisms (no-op and RNG-free when disabled)
+        self._initialise_optional_mechanisms(locality)
 
         # output layer exactly as before
         if self.nonlin_output:

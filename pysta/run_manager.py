@@ -37,9 +37,48 @@ NON_CONFIG_ARGUMENTS = frozenset(
         "overwrite",
         "prefix",
         "resume",
+        "resume_accept_platform_change",
         "run_name",
         "save_results",
     }
+)
+
+# Name of the per-run audit file that records every explicitly accepted
+# deviation from the strict resume contract (currently: platform string).
+RESUME_EVENTS_FILENAME = "resume_events.json"
+
+# (master argument, its disabling default, companion arguments) for the opt-in
+# conveyor-belt mechanisms.  While a mechanism is disabled none of its
+# arguments enters the managed run identity, so historical configurations keep
+# their exact hash.
+OPTIONAL_MECHANISM_ARGUMENTS = (
+    (
+        "reward_gated_shift",
+        False,
+        ("reward_gated_shift_bias", "reward_gated_shift_gate"),
+    ),
+    (
+        "conduction_velocity",
+        0.0,
+        ("conduction_delay_bin_microsteps", "conduction_delay_mode"),
+    ),
+    ("input_zone_noise_multiplier", 1.0, ("noise_multiplier_zone",)),
+    (
+        "divisive_normalization_strength",
+        0.0,
+        ("divisive_normalization_radius",),
+    ),
+    ("adaptation_strength", 0.0, ("adaptation_tau",)),
+    ("reward_state_reset_strength", 0.0, ("reward_state_reset_profile",)),
+    (
+        "reward_cyclic_transport_strength",
+        0.0,
+        (
+            "reward_cyclic_transport_displacement",
+            "reward_cyclic_transport_mode",
+            "reward_cyclic_transport_slots",
+        ),
+    ),
 )
 
 SOURCE_FILES = (
@@ -463,6 +502,23 @@ def derive_runtime_config(
             "unit_count": int(tau_values.numel()),
             "values_sha256": sha256_tensor(tau_values),
         }
+    if (
+        getattr(model, "reward_cyclic_transport_enabled", False)
+        and getattr(model, "reward_cyclic_transport_mode", "gaussian")
+        == "protected_cycle"
+    ):
+        result["protected_cyclic_memory"] = {
+            "slots": int(model.reward_cyclic_transport_slots),
+            "units_per_slot": int(model.h2_bank_indices.shape[1]),
+            "bank_indices_sha256": sha256_tensor(model.h2_bank_indices),
+            "permutation_sha256": sha256_tensor(model.h2_permutation),
+            "additional_memory_state_units": int(model.Nrec),
+            "definition": (
+                "instruction-loaded protected memory; exact one-bank cyclic "
+                "permutation per reward; shared bank-local navigation reader; "
+                "only the near bank drives actions"
+            ),
+        }
     return result
 
 
@@ -573,8 +629,45 @@ def build_model_summary(
             "line_decay": arguments.get("line_decay"),
             "line_init_scale": arguments.get("line_init_scale"),
             "readout_mode": arguments.get("readout_mode"),
+            # Two-port directional family only; historical summaries are
+            # unchanged because both entries are omitted at their defaults.
+            **(
+                {
+                    "recurrent_direction_bias": arguments.get(
+                        "recurrent_direction_bias", 0.0
+                    ),
+                }
+                if arguments.get("recurrent_mode", "legacy")
+                == "persistent_geodesic_directional"
+                else {}
+            ),
+            **(
+                {
+                    "instruction_routing": arguments.get("instruction_routing"),
+                    "actual_instruction_input_recipients": derived.get(
+                        "input_routing", {}
+                    ).get("instruction_location"),
+                }
+                if arguments.get("instruction_routing", "local") != "local"
+                else {}
+            ),
+            **_optional_mechanism_summary(arguments),
         },
     }
+
+
+def _optional_mechanism_summary(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize enabled conveyor-belt mechanisms; empty when none is enabled."""
+    enabled: dict[str, Any] = {}
+    for master, disabled, companions in OPTIONAL_MECHANISM_ARGUMENTS:
+        value = arguments.get(master, disabled)
+        if value == disabled:
+            continue
+        enabled[master] = value
+        for companion in companions:
+            if companion in arguments:
+                enabled[companion] = arguments.get(companion)
+    return {"conveyor_mechanisms": enabled} if enabled else {}
 
 
 def build_training_config(
@@ -613,6 +706,32 @@ def build_training_config(
     # retains the exact previous managed scientific identity.
     if arguments.get("spatial_tau_mode", "uniform") == "uniform":
         arguments.pop("spatial_tau_mode", None)
+    # The two-port directional family adds two opt-in controls that are absent
+    # from all historical configs.  Their disabled defaults are likewise
+    # omitted so every established configuration keeps its exact identity.
+    if arguments.get("instruction_routing", "local") == "local":
+        arguments.pop("instruction_routing", None)
+    if (
+        arguments.get("recurrent_mode", "legacy") != "persistent_geodesic_directional"
+        and arguments.get("recurrent_direction_bias", 0.0) == 0.0
+    ):
+        arguments.pop("recurrent_direction_bias", None)
+    # Optional conveyor-belt mechanisms: each master knob and its companion
+    # settings are omitted while the mechanism is disabled.
+    for master, disabled, companions in OPTIONAL_MECHANISM_ARGUMENTS:
+        if arguments.get(master, disabled) == disabled:
+            arguments.pop(master, None)
+            for companion in companions:
+                arguments.pop(companion, None)
+    if arguments.get("reward_cyclic_transport_mode", "gaussian") == "gaussian":
+        # Preserve the exact scientific identity of already-established H2
+        # gaussian runs as well as configurations with H2 disabled.
+        arguments.pop("reward_cyclic_transport_mode", None)
+        arguments.pop("reward_cyclic_transport_slots", None)
+    else:
+        # The protected cycle is specified by a number of exact permutation
+        # banks, not a physical interpolation displacement.
+        arguments.pop("reward_cyclic_transport_displacement", None)
     derived = derive_runtime_config(
         env,
         model,
@@ -834,6 +953,49 @@ def _provenance_incompatibilities(
     return incompatibilities
 
 
+def _record_accepted_platform_change(
+    run_dir: Path,
+    document: Mapping[str, Any],
+    current_provenance: Mapping[str, Any],
+    incompatibilities: Sequence[str],
+) -> Path:
+    """Append an audited platform-change acceptance to ``resume_events.json``.
+
+    The run's config.yaml and its compatibility hash are deliberately left
+    unchanged; this side file is the only record that a resume continued
+    across a different platform string, so downstream readers can see that
+    bitwise continuity of the optimizer trajectory is no longer guaranteed.
+    """
+    path = Path(run_dir) / RESUME_EVENTS_FILENAME
+    events: list[Any] = []
+    if path.is_file():
+        with path.open("r", encoding="utf8") as stream:
+            loaded = json.load(stream)
+        if isinstance(loaded, list):
+            events = loaded
+    stored = document.get("execution_provenance", {}).get("compatibility", {})
+    events.append(
+        {
+            "event": "resume_accepted_platform_change",
+            "accepted_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "recorded_platform": stored.get("platform"),
+            "current_platform": current_provenance.get("compatibility", {}).get(
+                "platform"
+            ),
+            "hostname": socket.gethostname(),
+            "incompatibilities": list(incompatibilities),
+            "note": (
+                "source files, runtime libraries, device and backend settings "
+                "matched exactly; only the platform string differed, so bitwise "
+                "continuity of the optimizer trajectory is not guaranteed across "
+                "this resume"
+            ),
+        }
+    )
+    _atomic_json_write(path, events)
+    return path
+
+
 def _find_v1_resume_directory(
     parent: Path,
     run_name: str,
@@ -949,9 +1111,31 @@ def prepare_run_directory(
             document, current_provenance
         )
         if incompatibilities:
+            # An operating-system update changes only the platform string.
+            # That is the one strict field an operator may explicitly accept:
+            # source, runtime libraries, device and backend settings must still
+            # match exactly.  The acceptance is audited in the run directory
+            # without touching the immutable config.yaml or the checkpoint
+            # binding, so identity and provenance hashes are unchanged.
+            only_platform = all(
+                item.startswith("platform:") for item in incompatibilities
+            )
+            if only_platform and bool(
+                launch_controls.get("resume_accept_platform_change", False)
+            ):
+                _record_accepted_platform_change(
+                    run_dir, document, current_provenance, incompatibilities
+                )
+                return run_dir, document
             raise ValueError(
                 "Managed resume provenance incompatibility; refusing to reuse "
                 f"{run_dir}. " + "; ".join(incompatibilities)
+                + (
+                    " (only the platform string differs; pass "
+                    "--resume_accept_platform_change 1 to continue anyway)"
+                    if only_platform
+                    else ""
+                )
             )
         return run_dir, document
 

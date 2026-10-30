@@ -279,6 +279,9 @@ _AGENT_TRANSIENT_STATE_NAMES = (
     "all_acts",
     "all_acts_time_name",
     "all_acts_metadata",
+    # H2-only protected memory; absent on H1 and all historical models.
+    "h2_memory",
+    "h2_memory_loaded",
 )
 
 

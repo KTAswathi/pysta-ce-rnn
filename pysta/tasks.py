@@ -433,6 +433,7 @@ def make_fmri_evaluation_schedule(kwargs: Mapping[str, object]):
                     min_manhattan_distance=int(
                         _value(kwargs, "min_goal_distance", 2)
                     ),
+                    instruction_routing=_value(kwargs, "instruction_routing", "local"),
                     prefer_all_pairs=True,
                 )
                 schedule.append(

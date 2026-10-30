@@ -9,6 +9,7 @@ __pycache__/
 /figures/
 /data/rnn_analyses/
 /data/abcd_task_analyses/
+/data/
 
 # Local cortical-embedding artifacts
 /data/embedding/anchor_checks/
@@ -20,3 +21,4 @@ __pycache__/
 /interactive_tasks/
 /references/
 /reports/
+/presentations/

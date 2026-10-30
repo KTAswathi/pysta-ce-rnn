@@ -576,6 +576,7 @@ class ABCDFMRIEnv:
         fixed_start: int | None = None,
         min_manhattan_distance: int = 2,
         prefer_all_pairs: bool = True,
+        instruction_routing: str = "local",
         **kwargs,
     ):
         self.batch = int(batch_size)
@@ -591,6 +592,24 @@ class ABCDFMRIEnv:
         self.max_navigation_steps = int(max_navigation_steps)
         self.min_manhattan_distance = int(min_manhattan_distance)
         self.prefer_all_pairs = bool(prefer_all_pairs)
+        # Cortical routing of the instruction-location channels only. The
+        # default keeps every historical model's routing (both spatial groups
+        # local to the Area-25-proximal band). ``opposite`` supplies the
+        # dorsal instruction port of the two-port family; current location is
+        # always routed locally.
+        routing_aliases = {
+            "local": "local",
+            "same_end": "local",
+            "global": "global",
+            "opposite": "opposite",
+            "opposite_end": "opposite",
+        }
+        instruction_routing = str(instruction_routing).lower()
+        if instruction_routing not in routing_aliases:
+            raise ValueError(
+                "instruction_routing must be 'local', 'global', or 'opposite'."
+            )
+        self.instruction_routing = routing_aliases[instruction_routing]
         if self.num_loops < 1:
             raise ValueError("num_loops must be positive.")
         if self.instruction_repeats < 1:
@@ -681,11 +700,16 @@ class ABCDFMRIEnv:
             if self.start_policy == "fixed"
             else self.start_policy
         )
+        instruction_routing = getattr(self, "instruction_routing", "local")
+        routing_signature = (
+            "" if instruction_routing == "local" else f"_instr{instruction_routing}"
+        )
         return (
             f"ABCDFMRIEnv_L3_loops{self.num_loops}_instr{self.instruction_repeats}/"
             f"{self.bank_name}_cfg{bank_digest}_idir{instruction_signature}"
             f"_exec{execution_signature}_start{start_signature}"
             f"_navcap{self.max_navigation_steps}_taskseed{self.seed}"
+            f"{routing_signature}"
         )
 
     @property
@@ -707,7 +731,7 @@ class ABCDFMRIEnv:
         """Describe cortical routing without encoding task semantics in the RNN."""
         return {
             "current_location": "local",
-            "instruction_location": "local",
+            "instruction_location": getattr(self, "instruction_routing", "local"),
             "execution_rule": "global",
             "phase": "global",
             "reward_event": "global",

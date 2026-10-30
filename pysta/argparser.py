@@ -132,14 +132,238 @@ def parse_args(**kwargs):
             'persistent_geodesic_floored',
             'persistent_geodesic_lowrank_global',
             'persistent_geodesic_lowrank_global_normalized',
+            'persistent_geodesic_directional',
         ],
         default='legacy',
         help=_tagged(
             ABCD_EMBEDDED,
             "recurrent parameterization: directly learned Wrec (legacy default), "
             "a fixed pure/floored geodesic kernel times learned dense Vrec, "
-            "separate persistent-geodesic and low-rank global branches, or "
-            "the same branches with a persistent RMS ratio and shared gain",
+            "separate persistent-geodesic and low-rank global branches, "
+            "the same branches with a persistent RMS ratio and shared gain, or "
+            "a pure persistent geodesic kernel whose magnitude is biased along "
+            "the Area-25-distance axis and RMS-matched to the symmetric kernel "
+            "(persistent_geodesic_directional; cortical models only)",
+        ),
+    )
+    parser.add_argument(
+        '--recurrent_direction_bias',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "direction bias in (-1, 1) of the persistent_geodesic_directional "
+            "kernel: kernel = exp(-D/line_decay) * (1 + bias * radial cosine), "
+            "RMS-matched to the symmetric kernel; positive favours "
+            "Area-25-far (dorsal) to Area-25-near (ventral) transmission, "
+            "negative is the polarity control; must be zero for other modes",
+        ),
+    )
+
+    # optional conveyor-belt mechanisms; every default disables its mechanism
+    # and is omitted from the managed run identity
+    parser.add_argument(
+        '--reward_gated_shift',
+        type=int,
+        default=0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "if true, add a second learned latent Vrec_shift under a fixed "
+            "geodesic kernel (same line_decay) that drives the recurrent update "
+            "only while the gate channel is on; requires a kernel-only "
+            "persistent recurrent_mode",
+        ),
+    )
+    parser.add_argument(
+        '--reward_gated_shift_bias',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "spatial anisotropy in (-1, 1) of the gated kernel, RMS-matched to "
+            "the symmetric kernel: 0 = undirected, positive favours Area-25-far "
+            "(dorsal) to Area-25-near (ventral) transmission, negative the "
+            "reverse; only used with --reward_gated_shift 1",
+        ),
+    )
+    parser.add_argument(
+        '--reward_gated_shift_gate',
+        choices=['reward', 'navigation'],
+        default='reward',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "which observation channel gates the shift channel: the reward_event "
+            "dwell (default) or the NAVIGATION phase channel (timing control)",
+        ),
+    )
+    parser.add_argument(
+        '--conduction_velocity',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "0 disables; otherwise every recurrent connection is delayed by "
+            "round(D/velocity) microsteps, D in normalized geodesic units "
+            "(N480 human embedding: 1 unit = 20.67 mm), binned by "
+            "--conduction_delay_bin_microsteps",
+        ),
+    )
+    parser.add_argument(
+        '--conduction_delay_bin_microsteps',
+        type=int,
+        default=4,
+        help=_tagged(ABCD_EMBEDDED, "lag bin width in microsteps for conduction delays (floor binning, so the shortest lags stay zero)"),
+    )
+    parser.add_argument(
+        '--conduction_delay_mode',
+        choices=['geodesic', 'shuffled'],
+        default='geodesic',
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "geodesic: lag follows cortical distance; shuffled: the same lag "
+            "matrix under a seeded unit permutation (same lag multiset, no "
+            "relation to the kernel geometry; the topography control)",
+        ),
+    )
+    parser.add_argument(
+        '--input_zone_noise_multiplier',
+        type=float,
+        default=1.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "1 disables; otherwise recurrent noise in the selected zone is "
+            "multiplied by this factor (port-degradation gradient)",
+        ),
+    )
+    parser.add_argument(
+        '--noise_multiplier_zone',
+        choices=['same_end', 'opposite_end', 'global', 'gradient', 'reversed_gradient'],
+        default='same_end',
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "zone receiving the noise multiplier: the Area-25-proximal band "
+            "(default), the opposite band, every unit (magnitude control), or a "
+            "graded profile linear in normalized seed distance: 'gradient' puts "
+            "the full multiplier at the seed and 1 at the farthest unit, "
+            "'reversed_gradient' is its mirror (polarity control)",
+        ),
+    )
+    parser.add_argument(
+        '--divisive_normalization_strength',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "0 disables; otherwise r <- relu(z) / (1 + strength * neighbourhood-"
+            "mean rate), a local capacity limit",
+        ),
+    )
+    parser.add_argument(
+        '--divisive_normalization_radius',
+        type=float,
+        default=0.29,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "e-fold radius of the normalization pool in normalized geodesic "
+            "units (default 0.29 = 6 mm on the N480 embedding); <= 0 pools over "
+            "the whole sheet (the locality control)",
+        ),
+    )
+    parser.add_argument(
+        '--adaptation_strength',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "0 disables; otherwise uniform spike-frequency adaptation: every "
+            "unit receives a subtractive current strength * a_i, where a_i "
+            "tracks its own firing rate with time constant --adaptation_tau",
+        ),
+    )
+    parser.add_argument(
+        '--adaptation_tau',
+        type=float,
+        default=50.0,
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "time constant of the adaptation variable in recurrent microsteps "
+            "(10 microsteps = one task event); only used with a positive "
+            "--adaptation_strength",
+        ),
+    )
+    parser.add_argument(
+        '--reward_state_reset_strength',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "0 disables; otherwise, once per reward-dwell event, the recurrent "
+            "state is multiplied by 1 - strength * profile_i (H1: reward-locked "
+            "graded reset); at strength 1 the unit nearest the Area-25 seed is "
+            "wiped and the farthest unit is untouched",
+        ),
+    )
+    parser.add_argument(
+        '--reward_state_reset_profile',
+        choices=['area25_linear', 'reversed_area25_linear'],
+        default='area25_linear',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "area25_linear: profile = 1 at the nearest-to-seed unit, 0 at the "
+            "farthest, linear in normalized seed distance; reversed_area25_linear "
+            "is the mirror-image polarity control; only used with a positive "
+            "--reward_state_reset_strength",
+        ),
+    )
+    parser.add_argument(
+        '--reward_cyclic_transport_strength',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "0 completely disables H2; protected_cycle requires strength 1. "
+            "In the legacy gaussian mode, once per reward-dwell event, z <- (1 - g) z + "
+            "g T z where T is the fixed, content-agnostic, row-normalized "
+            "transport operator that resamples the state field one displacement "
+            "closer to the Area-25 seed and recycles the ventral edge to the far "
+            "edge (H2: reward-clocked cyclic transport)",
+        ),
+    )
+    parser.add_argument(
+        '--reward_cyclic_transport_mode',
+        choices=['gaussian', 'protected_cycle'],
+        default='gaussian',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "gaussian preserves the original H2 resampling implementation; "
+            "protected_cycle uses exact cyclic permutation of protected memory "
+            "banks, with a shared bank-local reader and no inter-bank navigation "
+            "recurrence; ignored when --reward_cyclic_transport_strength is 0",
+        ),
+    )
+    parser.add_argument(
+        '--reward_cyclic_transport_slots',
+        type=int,
+        default=4,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "number of equal-size memory banks (existing near port first, "
+            "remaining units ranked by Area-25 distance) for "
+            "protected_cycle; Nrec must be divisible by this number; ignored "
+            "when H2 is disabled or mode is gaussian",
+        ),
+    )
+    parser.add_argument(
+        '--reward_cyclic_transport_displacement',
+        type=float,
+        default=0.5,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "displacement per reward event in normalized geodesic units (N480 "
+            "human embedding: 1 unit = 20.67 mm); the interpolation width is "
+            "displacement / 3; only used with a positive "
+            "--reward_cyclic_transport_strength in gaussian mode; ignored by "
+            "protected_cycle, which advances exactly one bank per reward",
         ),
     )
     parser.add_argument(
@@ -192,6 +416,18 @@ def parse_args(**kwargs):
     parser.add_argument('--localize_wall_input', default=0, type=int, help=_tagged(ABCD_ROUTING_IGNORED, "legacy maze-routing flag; it is stored in the model name but ABCD has no wall-input group"))
     parser.add_argument('--local_fraction', type=float, default=None, help=_tagged(ABCD_EMBEDDED, "fraction of recurrent units in each local input/readout band (task default: maze=1/6, ABCD=1/4)"))
     parser.add_argument('--readout_mode', default='global', type=str, help=_tagged(ABCD_EMBEDDED, "readout routing: global, same_end, or opposite_end"))
+    parser.add_argument(
+        '--instruction_routing',
+        choices=['local', 'global', 'opposite'],
+        default='local',
+        help=_tagged(
+            ABCD_EMBEDDED,
+            "cortical routing of the ABCD instruction-location channels only: "
+            "local (default; the same Area-25-proximal band as current "
+            "location), global, or opposite (the band farthest from the "
+            "Area-25 seed); current location always stays local",
+        ),
+    )
 
     # cortical embedding options
     parser.add_argument(
@@ -255,6 +491,18 @@ def parse_args(**kwargs):
         help=_tagged(
             ABCD_TASK,
             "resume an interrupted managed --run_name launch from checkpoints/latest.pt; the exact resolved configuration must match",
+        ),
+    )
+    parser.add_argument(
+        '--resume_accept_platform_change',
+        default=0,
+        type=int,
+        help=_tagged(
+            ABCD_TASK,
+            "with --resume 1, continue even if only the recorded platform string "
+            "(e.g. the macOS version) differs from launch; source files, runtime "
+            "libraries, device and backend settings must still match exactly, "
+            "and the acceptance is audited in the run's resume_events.json",
         ),
     )
 
@@ -356,7 +604,51 @@ def parse_args(**kwargs):
             "spatial_tau_mode forward/reversed is available only for "
             "model_type=corticallyembedded"
         )
-        
+    if (
+        parameters["recurrent_mode"] == "persistent_geodesic_directional"
+        and parameters["model_type"] != "corticallyembedded"
+    ):
+        raise ValueError(
+            "recurrent_mode persistent_geodesic_directional is available only "
+            "for model_type=corticallyembedded"
+        )
+    if (
+        parameters["instruction_routing"] != "local"
+        and parameters["model_type"] == "vanilla"
+    ):
+        raise ValueError(
+            "instruction_routing global/opposite requires an embedded model "
+            "(model_type=lineembedded or corticallyembedded)"
+        )
+    if (
+        parameters["reward_gated_shift_bias"] != 0.0
+        and parameters["model_type"] != "corticallyembedded"
+    ):
+        raise ValueError(
+            "a direction-biased reward_gated_shift is available only for "
+            "model_type=corticallyembedded"
+        )
+    if parameters["reward_gated_shift"] and parameters["model_type"] == "vanilla":
+        raise ValueError("reward_gated_shift requires an embedded model")
+    if parameters["model_type"] == "vanilla" and (
+        parameters["conduction_velocity"] != 0.0
+        or parameters["input_zone_noise_multiplier"] != 1.0
+        or parameters["divisive_normalization_strength"] != 0.0
+        or parameters["adaptation_strength"] != 0.0
+    ):
+        raise ValueError(
+            "conduction delays, zone noise multipliers, divisive normalization "
+            "and spike-frequency adaptation require an embedded model"
+        )
+    if parameters["model_type"] != "corticallyembedded" and (
+        parameters["reward_state_reset_strength"] != 0.0
+        or parameters["reward_cyclic_transport_strength"] != 0.0
+    ):
+        raise ValueError(
+            "reward_state_reset and reward_cyclic_transport require "
+            "model_type=corticallyembedded (they use the Area-25 seed distance)"
+        )
+
     bool_parameters = [
         "changing_trial_maze",
         "dynamic_rew",
@@ -372,6 +664,8 @@ def parse_args(**kwargs):
         "localize_wall_input",
         "run_final_fmri_evaluation",
         "resume",
+        "resume_accept_platform_change",
+        "reward_gated_shift",
     ]
 
     for parameter in bool_parameters:
