@@ -1,0 +1,9 @@
+# ABCD reference baseline on the shared architecture: identical to the frozen
+# sweep's "baseline" cell (abcd_mech_baseline_s1).
+extends: shared_architecture.yaml
+task: abcd_fmri
+tag: baseline
+hypotheses:
+  goal_input_routing: {enabled: true, mode: local}
+run:
+  name: "{task}_{tag}_s{seed}"

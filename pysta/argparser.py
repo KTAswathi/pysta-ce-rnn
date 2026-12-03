@@ -40,6 +40,19 @@ TASK_DEFAULTS = {
         "local_fraction": 1.0 / 4.0,
         "lrate": 1e-4,
     },
+    # Single-pass ABCD on the maze-matched scaffold (the trained N480 maze
+    # reference): 80-unit location footprint, batch 200, learning rate 3e-4.
+    "abcd_linear": {
+        "model_type": "corticallyembedded",
+        "Nrec": 480,
+        "batch_size": 200,
+        "embedding_name": "mpfc_projected_mask_linear0p1",
+        "embedding_species": "human",
+        "embedding_seed": 42,
+        "local_fraction": 1.0 / 6.0,
+        "lrate": 3e-4,
+        "n_loops": 1,
+    },
 }
 
 
@@ -69,7 +82,7 @@ def parse_args(**kwargs):
     # to construct exactly the same task.
     parser.add_argument(
         '--task',
-        choices=['maze', 'abcd_fmri'],
+        choices=['maze', 'abcd_fmri', 'abcd_linear'],
         default='maze',
         help=_tagged(ABCD_AND_MAZE, "behavioural task to train: maze or ABCD fMRI"),
     )
@@ -431,6 +444,20 @@ def parse_args(**kwargs):
 
     # cortical embedding options
     parser.add_argument(
+        '--goal_input_routing',
+        choices=['flag', 'local', 'global', 'opposite'],
+        default='flag',
+        help=_tagged(
+            MAZE_ONLY,
+            "maze reward/goal-landscape input routing: flag (default) follows "
+            "the legacy --localize_rew_input switch; local/global/opposite "
+            "route the goal channels to the Area-25-proximal band, every unit, "
+            "or the band farthest from the seed (the maze counterpart of "
+            "--instruction_routing; ABCD routes instruction channels with that "
+            "option instead and rejects this one)",
+        ),
+    )
+    parser.add_argument(
         '--embedding_name',
         default=None,
         type=str,
@@ -480,8 +507,19 @@ def parse_args(**kwargs):
         type=str,
         default=None,
         help=_tagged(
-            ABCD_TASK,
-            "short human-readable name enabling the managed models/abcd_fmri/<name>_<config-hash>/ layout; omitted preserves the legacy layout",
+            ABCD_AND_MAZE,
+            "short human-readable name enabling the managed models/<run_root>/<name>_<config-hash>/ layout; omitted preserves the legacy layout",
+        ),
+    )
+    parser.add_argument(
+        '--run_root',
+        type=str,
+        default=None,
+        help=_tagged(
+            ABCD_AND_MAZE,
+            "directory under models/ that holds managed runs (a launch control, "
+            "never part of the run identity); omitted keeps the established "
+            "models/<task>/ location, the YAML launcher uses experiments/<task>",
         ),
     )
     parser.add_argument(
@@ -489,8 +527,19 @@ def parse_args(**kwargs):
         default=0,
         type=int,
         help=_tagged(
-            ABCD_TASK,
+            ABCD_AND_MAZE,
             "resume an interrupted managed --run_name launch from checkpoints/latest.pt; the exact resolved configuration must match",
+        ),
+    )
+    parser.add_argument(
+        '--checkpoint_every',
+        default=0,
+        type=int,
+        help=_tagged(
+            ABCD_AND_MAZE,
+            "managed runs: additionally keep a permanent full checkpoint every "
+            "this many updates under checkpoints/snapshots/ (0 disables; must be "
+            "a multiple of --eval_freq; a launch control, not part of the run identity)",
         ),
     )
     parser.add_argument(
@@ -498,7 +547,7 @@ def parse_args(**kwargs):
         default=0,
         type=int,
         help=_tagged(
-            ABCD_TASK,
+            ABCD_AND_MAZE,
             "with --resume 1, continue even if only the recorded platform string "
             "(e.g. the macOS version) differs from launch; source files, runtime "
             "libraries, device and backend settings must still match exactly, "
@@ -586,6 +635,10 @@ def parse_args(**kwargs):
         parameters[key] = value
 
     parameters = apply_task_defaults(parameters)
+    if parameters["task"] == "abcd_linear" and int(parameters["n_loops"]) != 1:
+        raise ValueError("abcd_linear is a single A->B->C->D pass: n_loops must be 1")
+    if int(parameters.get("checkpoint_every") or 0) % int(parameters["eval_freq"]) != 0:
+        raise ValueError("checkpoint_every must be a multiple of eval_freq")
 
     if parameters["spatial_tau_mode"] not in {
         "uniform",
@@ -640,6 +693,14 @@ def parse_args(**kwargs):
             "conduction delays, zone noise multipliers, divisive normalization "
             "and spike-frequency adaptation require an embedded model"
         )
+    if parameters.get("goal_input_routing", "flag") != "flag":
+        if parameters["task"] != "maze":
+            raise ValueError(
+                "goal_input_routing applies to the maze task only; route ABCD "
+                "instruction channels with --instruction_routing"
+            )
+        if parameters["model_type"] == "vanilla":
+            raise ValueError("goal_input_routing requires an embedded model")
     if parameters["model_type"] != "corticallyembedded" and (
         parameters["reward_state_reset_strength"] != 0.0
         or parameters["reward_cyclic_transport_strength"] != 0.0

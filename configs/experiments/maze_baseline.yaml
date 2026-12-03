@@ -1,0 +1,24 @@
+# Maze default: the configuration of the trained reference maze model
+#   models/MazeEnv_L4_max6/landscape_changing-rew_dynamic-rew_constant-maze/
+#     allo_planrew_plan5-6-7/CorticallyEmbeddedRNN/iter10_tau5.0_opt/
+#     N480_linout_cortical_mpfc_projected_mask_linear0p1_eseed42_ld0.12_dr1e-07_
+#     lfrac0.16666666666666666_loc1_rew0_wall0_roglobal_anchorautoanchor/model0.p
+# on the shared architecture, except for the input footprint: the trained
+# model used local_fraction 1/6 (the 80-unit Area-25 seed band), whereas this
+# default keeps the shared 1/4 footprint (the 120-unit band used by the ABCD
+# reference runs).  The model seed is 0 and training runs for 200000 updates,
+# as for that model.  Everything else (embedding, timescale, noise,
+# regularisers, legacy recurrent mode, global readout, maze trial structure,
+# learning rate 3e-4, batch 200) is already the shared value.  Every hypothesis
+# added after that model was trained resolves to its disabled value here.
+extends: shared_architecture.yaml
+task: maze
+tag: baseline
+training:
+  num_epochs: 200000
+  seed: 0
+hypotheses:
+  goal_input_routing: {enabled: false}      # reward landscape to every unit (legacy default)
+  localized_wall_input: {enabled: false}
+run:
+  name: "{task}_{tag}_s{seed}"

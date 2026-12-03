@@ -1,0 +1,54 @@
+# Linear ABCD (task abcd_linear): the ABCD instruction -> navigation task with a
+# single A->B->C->D pass that ends after D's reward dwell (no D->A wrap, no
+# delay phase, no execution cue beyond the existing phase channel).
+# Architecture, routing, recurrent dynamics, initialisation and constraints
+# match the trained maze N480 reference model: current location to the 80-unit
+# Area-25 seed band (local_fraction 1/6), instruction locations to all units
+# (as the maze's reward input), global readout, legacy recurrence with the
+# geodesic initialisation (0.12) and distance regularisation (1e-7), tau 5,
+# 10 microsteps.  Training matches that model too: batch 200, learning rate
+# 3e-4, seed 0, up to 200000 updates.  ABCD-specific parts are unchanged: 24
+# input channels, four action logits, the 12-configuration bank, both
+# instruction directions and execution relations, navigation cap 200, greedy
+# autonomous validation and the 20-cell factorial evaluation.
+extends: shared_architecture.yaml
+task: abcd_linear
+tag: baseline
+training:
+  num_epochs: 200000
+  seed: 0
+  task_overrides:
+    abcd_linear:
+      lrate: 3.0e-4
+      batch_size: 200
+      evaluation_mode: familiar
+      run_final_fmri_evaluation: 1
+task_options:
+  abcd_linear:
+    n_loops: 1
+    instruction_repeats: 2
+    max_navigation_steps: 200
+    instruction_directions: [forward, backward]
+    execution_relations: [same, reverse]
+    min_goal_distance: 2
+    start_position_policy: exclude_first_goal
+    configuration_seed: 0
+    train_configuration_seed: 0
+    eval_configuration_seed: 1
+    train_configurations: "0,2,4,8;2,6,8,0;5,1,3,7;6,8,0,4;7,3,5,1;8,0,4,2;2,8,4,6;2,0,4,6;8,0,6,2;8,4,2,6;2,8,6,4;8,4,6,0"
+    familiar_configurations: "0,2,4,8;2,6,8,0;5,1,3,7;6,8,0,4;7,3,5,1;8,0,4,2;2,8,4,6;2,0,4,6;8,0,6,2;8,4,2,6;2,8,6,4;8,4,6,0"
+    fmri_base_configurations: "0,2,4,8;2,6,8,0;5,1,3,7;6,8,0,4;7,3,5,1"
+    num_train_configurations: 12
+    eval_task_seed: 2
+    fmri_evaluation_seed: 3
+    train_task_seed: 0
+hypotheses:
+  local_input_footprint: {enabled: true, fraction: 0.16666666666666666}
+  localized_location_input: {enabled: true}
+  goal_input_routing: {enabled: false}        # instruction locations to all 480 units
+  readout_locality: {enabled: false}          # global readout
+  geodesic_recurrent_initialisation: {enabled: true, decay: 0.12, scale: 1.0}
+  distance_regularisation: {enabled: true, strength: 1.0e-7}
+run:
+  name: "{task}_{tag}_s{seed}"
+  checkpoint_every: 5000                      # permanent snapshots under checkpoints/snapshots/

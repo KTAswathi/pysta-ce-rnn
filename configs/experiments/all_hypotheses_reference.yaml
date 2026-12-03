@@ -1,0 +1,36 @@
+# Reference listing of every registered hypothesis with its parameters, all
+# explicitly switched off.  Copy an entry into an experiment and set
+# enabled: true to test it; the resolver rejects entries the chosen task
+# cannot express (see configs/experiments/README.md for the reasons) and
+# refuses two hypotheses that share one switch (e.g. two recurrent modes).
+extends: shared_architecture.yaml
+task: abcd_fmri
+tag: reference
+hypotheses:
+  # input routing
+  local_input_footprint: {enabled: false}              # disabled = fraction 1.0 (global input)
+  localized_location_input: {enabled: true}            # ABCD: fixed on by the environment
+  goal_input_routing: {enabled: false, mode: local}    # mode: local | global | opposite
+  localized_wall_input: {enabled: false}               # maze only
+  # readout
+  readout_locality: {enabled: false, mode: same_end}   # mode: same_end | opposite_end
+  # connectivity initialisation and regularisation
+  geodesic_recurrent_initialisation: {enabled: false, decay: 0.12, scale: 1.0}
+  distance_regularisation: {enabled: false, strength: 1.0e-7}
+  # recurrent parameterisation (at most one enabled)
+  persistent_geodesic_kernel: {enabled: false, decay: 0.12}
+  kernel_floor: {enabled: false, decay: 0.12, floor: 0.05}
+  lowrank_global_branch: {enabled: false, decay: 0.12, rank: 8, alpha: 0.05}
+  normalized_global_branch: {enabled: false, decay: 0.12, rank: 8, alpha: 0.05, rms_ratio: 0.49}
+  directional_kernel: {enabled: false, decay: 0.5, bias: 0.5}
+  # dynamics
+  spatial_tau_gradient: {enabled: false, direction: forward}
+  conduction_delay: {enabled: false, velocity: 0.029, bin_microsteps: 4, mode: geodesic}
+  zone_noise: {enabled: false, multiplier: 300.0, zone: same_end}
+  divisive_normalization: {enabled: false, strength: 3.0, radius: 0.29}
+  spike_frequency_adaptation: {enabled: false, strength: 0.5, tau: 100.0}
+  # event-locked (ABCD only: the maze has no reward-dwell channel)
+  reward_gated_shift: {enabled: false, bias: 0.0, gate: reward}
+  reward_state_reset: {enabled: false, strength: 1.0, profile: area25_linear}
+  reward_cyclic_transport: {enabled: false, strength: 1.0, displacement: 0.5}
+  protected_cycle: {enabled: false, slots: 4}

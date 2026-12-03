@@ -9,7 +9,12 @@ from typing import Mapping
 from .envs import MazeEnv
 
 
-SUPPORTED_TASKS = ("maze", "abcd_fmri")
+SUPPORTED_TASKS = ("maze", "abcd_fmri", "abcd_linear")
+# Tasks implemented by ABCDFMRIEnv.  ``abcd_linear`` is the same instruction ->
+# navigation task with a single A->B->C->D pass (num_loops fixed to 1, no D->A
+# wrap); observations, actions and every other option are identical, so
+# weights transfer between the two.
+ABCD_TASKS = ("abcd_fmri", "abcd_linear")
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,10 @@ def _value(kwargs: Mapping[str, object], key: str, default):
     """Return a configured value while treating ``None`` as unspecified."""
     value = kwargs.get(key)
     return default if value is None else value
+
+
+def _default_loops(kwargs: Mapping[str, object]) -> int:
+    return 1 if kwargs.get("task") == "abcd_linear" else 5
 
 
 def _abcd_evaluation_mode(kwargs: Mapping[str, object]) -> str:
@@ -273,8 +282,10 @@ def make_environment(kwargs: Mapping[str, object], split: str = "train"):
     task = kwargs.get("task", "maze")
     if task == "maze":
         return MazeEnv(**dict(kwargs))
-    if task != "abcd_fmri":
+    if task not in ABCD_TASKS:
         raise ValueError(f"Unknown task: {task}")
+    if task == "abcd_linear" and int(_value(kwargs, "n_loops", 1)) != 1:
+        raise ValueError("abcd_linear is a single A->B->C->D pass: n_loops must be 1.")
 
     from .abcd_env import ABCDFMRIEnv
 
@@ -298,7 +309,7 @@ def make_environment(kwargs: Mapping[str, object], split: str = "train"):
         "bank_name": "train" if split == "train" else f"eval_{evaluation_mode}",
         "instruction_directions": kwargs.get("instruction_directions"),
         "execution_relations": kwargs.get("execution_relations"),
-        "num_loops": int(_value(kwargs, "n_loops", 5)),
+        "num_loops": int(_value(kwargs, "n_loops", _default_loops(kwargs))),
         "instruction_repeats": int(_value(kwargs, "instruction_repeats", 2)),
         "max_navigation_steps": int(_value(kwargs, "max_navigation_steps", 200)),
         "start_policy": _value(kwargs, "start_position_policy", "exclude_first_goal"),
@@ -318,8 +329,8 @@ def _fmri_base_configuration_bank(kwargs: Mapping[str, object]):
     no explicit bank is supplied, the documented synthetic fallback from
     :mod:`pysta.abcd_env` is used.
     """
-    if kwargs.get("task", "maze") != "abcd_fmri":
-        raise ValueError("Final factorial fMRI evaluation is only defined for abcd_fmri.")
+    if kwargs.get("task", "maze") not in ABCD_TASKS:
+        raise ValueError("Final factorial fMRI evaluation is only defined for abcd_fmri and abcd_linear.")
 
     using_default = kwargs.get("fmri_base_configurations") is None
     if using_default and not bool(kwargs.get("run_final_fmri_evaluation", False)):
@@ -423,7 +434,7 @@ def make_fmri_evaluation_schedule(kwargs: Mapping[str, object]):
                     ),
                     instruction_directions=(instruction_direction,),
                     execution_relations=(execution_relation,),
-                    num_loops=int(_value(kwargs, "n_loops", 5)),
+                    num_loops=int(_value(kwargs, "n_loops", _default_loops(kwargs))),
                     instruction_repeats=int(_value(kwargs, "instruction_repeats", 2)),
                     max_navigation_steps=int(
                         _value(kwargs, "max_navigation_steps", 200)

@@ -354,15 +354,28 @@ def resolve_managed_run(
 
     name = _validate_folder_name(folder_name)
     root = Path(REPO_ROOT if repo_root is None else repo_root).expanduser().resolve()
-    managed_root = (root / "models" / "abcd_fmri").resolve()
-    candidate = managed_root / name
-    if candidate.is_symlink():
-        raise ValueError(f"Managed run directory may not be a symlink: {candidate}")
-    if not candidate.is_dir():
-        raise FileNotFoundError(f"Managed run directory does not exist: {candidate}")
+    # Established hand-launched runs live in models/abcd_fmri/; runs launched
+    # from experiment configurations live in models/experiments/abcd_fmri/.
+    managed_roots = [
+        (root / "models" / "abcd_fmri").resolve(),
+        (root / "models" / "experiments" / "abcd_fmri").resolve(),
+    ]
+    candidate = None
+    managed_root = managed_roots[0]
+    for managed_root in managed_roots:
+        candidate = managed_root / name
+        if candidate.is_symlink():
+            raise ValueError(f"Managed run directory may not be a symlink: {candidate}")
+        if candidate.is_dir():
+            break
+    else:
+        raise FileNotFoundError(
+            "Managed run directory does not exist under "
+            f"{' or '.join(str(path) for path in managed_roots)}: {name}"
+        )
     run_dir = candidate.resolve()
     if run_dir.parent != managed_root:
-        raise ValueError(f"Managed run escaped models/abcd_fmri: {candidate}")
+        raise ValueError(f"Managed run escaped {managed_root}: {candidate}")
 
     config = run_dir / "config.yaml"
     checkpoints = run_dir / "checkpoints"

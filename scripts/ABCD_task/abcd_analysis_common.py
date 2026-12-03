@@ -254,8 +254,8 @@ def load_training_config(config_path: Path | str) -> tuple[dict[str, Any], dict[
             f"training_config.arguments in {path}."
         )
     kwargs = {str(key): value for key, value in dict(arguments).items()}
-    if kwargs.get("task") != "abcd_fmri":
-        raise ValueError(f"Expected task='abcd_fmri', got {kwargs.get('task')!r}.")
+    if kwargs.get("task") not in pysta.tasks.ABCD_TASKS:
+        raise ValueError(f"Expected an ABCD task, got {kwargs.get('task')!r}.")
     return kwargs, document
 
 

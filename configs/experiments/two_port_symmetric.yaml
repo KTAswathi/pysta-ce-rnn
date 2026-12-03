@@ -1,0 +1,14 @@
+# Two-port scaffold on a symmetric persistent geodesic kernel, usable for either
+# task: location input at the Area-25 band, goal information at the far band,
+# readout from the Area-25 band.  Switch tasks with --task; nothing else changes.
+extends: shared_architecture.yaml
+task: abcd_fmri
+tag: twoport_sym
+hypotheses:
+  goal_input_routing: {enabled: true, mode: opposite}
+  readout_locality: {enabled: true, mode: same_end}
+  persistent_geodesic_kernel: {enabled: true, decay: 0.5}
+  geodesic_recurrent_initialisation: {enabled: true, decay: 0.5, scale: 0.3107}
+  distance_regularisation: {enabled: false}
+run:
+  name: "{task}_{tag}_s{seed}"

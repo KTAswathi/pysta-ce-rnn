@@ -1,0 +1,6 @@
+# Two-port symmetric scaffold plus geodesic conduction delays, a task-agnostic
+# dynamical hypothesis (works for maze and abcd_fmri alike).
+extends: two_port_symmetric.yaml
+tag: twoport_delay
+hypotheses:
+  conduction_delay: {enabled: true, velocity: 0.029, bin_microsteps: 4, mode: geodesic}

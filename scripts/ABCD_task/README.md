@@ -69,3 +69,22 @@ optimizer log).
 indexing, collection schemas, and cortical geometry. 
 The exact historical joint-decoder implementation needed by the active Csubs
 analysis lives independently in `abcd_csubs_decoder.py`.
+
+## Analyses outside the reference pipeline
+
+These collect their own trials from a checkpoint, only read the run directory,
+and do not depend on the four-stage pipeline above. They work on single-pass
+(`abcd_linear`) runs, which the reference pipeline cannot analyse, and can be
+used on the snapshots of a run that is still training.
+
+| script | what it does | output |
+|---|---|---|
+| `abcd_decoder_gradient.py CHECKPOINT [--control CHECKPOINT]` | future-location decodability and the anatomical ordering of step-lag and goal-lag decoders, with the untrained control | `data/abcd_task_analyses/<run>/decoder_gradient/<policy>/<checkpoint>/decoder_gradient.{json,npz,png}` |
+| `abcd_decoder_gradient_trajectory.py RUN_DIR` | the same for every snapshot of a run, plotted against training updates | `data/abcd_task_analyses/<run>/decoder_gradient/trajectory_*` |
+| `abcd_linear_subspace_methods.py CHECKPOINT... [--control CHECKPOINT]` | linear ABCD only: lag subspaces identified by joint decoders, independent decoders and lag-specific PCA; surface maps, gradient and principal angles | `data/abcd_task_analyses/<run>/subspace_methods/<policy>/<checkpoint>/` |
+| `maze_decoder_gradient_reference.py`, `maze_subspace_methods.py` | the two analyses above on the trained maze N480 model and untrained networks | `data/comparisons/decoder_gradient_maze_reference/`, `data/comparisons/subspace_methods_maze_reference/` |
+
+`subspace_methods.py` is the shared library of the three-method comparison.
+Methods and interpretation: `reports/LINEAR_ABCD_IMPLEMENTATION.md` (section 6)
+and `reports/SUBSPACE_METHODS_ANALYSIS.md`. A list of every analysis in the
+repository is in `reports/TASKS_AND_ANALYSES.md`.

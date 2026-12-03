@@ -125,6 +125,41 @@ resolved kwargs and an exact CPU best-checkpoint state dict so the collector
 can reconstruct future mechanism-sweep models without loading a pickled
 training object.
 
+## Unified task framework (maze and ABCD on one architecture)
+
+Both behavioural tasks train the same `CorticallyEmbeddedRNN` on the same
+N480 human mPFC embedding, and every biological hypothesis is a named switch
+that applies to either task. Experiments are described by YAML files under
+`configs/experiments/` with four sections (`task`, `model`, `hypotheses`,
+`training` with `task_overrides`, plus `task_options` for environment settings
+that only one task has). `pysta/experiment_config.py` resolves a file into
+exactly the keyword arguments the command line would produce, so defaults,
+validations and the managed-run identity hash stay with `pysta.argparser`;
+`pysta/hypotheses.py` is the registry of the 21 switchable hypotheses with
+their CLI mappings, parameters and task applicability
+(`python scripts/train_from_config.py --inventory`). Managed runs
+(`--run_name`) now work for both tasks; runs launched from configurations are
+written under `models/experiments/<task>/<run_name>_<hash>/` (`--run_root` is
+the launch control; hand-launched CLI runs keep `models/<task>/`).
+
+```bash
+python scripts/train_from_config.py configs/experiments/abcd_baseline.yaml --print-command
+python scripts/train_from_config.py configs/experiments/two_port_symmetric.yaml --task maze --dry-run
+python scripts/train_from_config.py configs/experiments/two_port_conduction_delay.yaml --task maze
+```
+
+Task differences are confined to each environment's observation groups and
+routing hook (`obs_inds()` / `input_routing()`), the loss masks the
+environment supplies, and the `task_overrides`/`task_options` blocks. The maze
+gains `--goal_input_routing {flag,local,global,opposite}` so the two-port
+scaffold (goal information at the far band) can be stated for it exactly as
+`--instruction_routing opposite` states it for ABCD; `flag` (the default)
+keeps the legacy `--localize_rew_input` behaviour and every established maze
+model name. The reward-locked mechanisms (reward-gated shift, H1 reset, H2
+transport) need the ABCD reward-dwell channel and are refused for the maze
+with that reason; see `configs/experiments/README.md` for the full inventory
+and the documented limitations.
+
 ## Installation
 
 Create and activate a conda environment:

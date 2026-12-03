@@ -67,7 +67,7 @@ def _save_best_checkpoint(rnn, savename, *, task):
     checkpoint_path = f"{savename}_best.pt"
     torch.save(rnn, checkpoint_path)
     portable_state_path = None
-    if task == "abcd_fmri":
+    if task in pysta.tasks.ABCD_TASKS:
         portable_state_path = f"{savename}_best_portable_state_dict.pt"
         # CPU clones make this artifact device-independent without mutating the
         # live model or changing the established whole-object checkpoint.
@@ -727,13 +727,13 @@ def main_train(kwargs):
     task = kwargs.get("task", "maze")
     evaluation_mode = (
         pysta.tasks._abcd_evaluation_mode(kwargs)
-        if task == "abcd_fmri"
+        if task in pysta.tasks.ABCD_TASKS
         else None
     )
     env = pysta.tasks.make_environment(kwargs, split="train")
     eval_env = (
         pysta.tasks.make_environment(kwargs, split="eval")
-        if task == "abcd_fmri"
+        if task in pysta.tasks.ABCD_TASKS
         else None
     )
     fmri_factorial_schedule = None
@@ -752,8 +752,8 @@ def main_train(kwargs):
     run_document = None
     managed_resume_provenance_hash = None
     if managed_run:
-        if task != "abcd_fmri":
-            raise ValueError("--run_name is currently supported only for --task abcd_fmri.")
+        if task not in pysta.tasks.SUPPORTED_TASKS:
+            raise ValueError(f"--run_name is supported for tasks {pysta.tasks.SUPPORTED_TASKS}.")
         if not kwargs.get("save_results", True):
             raise ValueError("--run_name requires --save_results 1.")
         if kwargs.get("prefix"):
@@ -785,6 +785,7 @@ def main_train(kwargs):
             launch_controls=launch_controls,
             resume=resume_managed,
             repo_root=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+            run_root=kwargs.get("run_root"),
         )
         managed_resume_provenance_hash = run_manager.resume_provenance_hash(
             run_document
@@ -795,7 +796,7 @@ def main_train(kwargs):
         if resume_managed:
             raise ValueError("--resume requires --run_name.")
         model_namespace = f"{env.name}/{rnn.name}"
-        if task == "abcd_fmri":
+        if task in pysta.tasks.ABCD_TASKS:
             # Best-checkpoint selection depends on the evaluation configuration
             # set, so keep familiar- and held-out-selected runs unambiguous on disk.
             model_namespace = f"{model_namespace}/evaluation_{evaluation_mode}"
@@ -813,7 +814,7 @@ def main_train(kwargs):
         
     if kwargs["save_results"]:
         os.makedirs(f"{dirname}", exist_ok = True)
-        if task == "abcd_fmri" and not managed_run:
+        if task in pysta.tasks.ABCD_TASKS and not managed_run:
             _write_abcd_portable_kwargs(savename, kwargs)
 
     # instantiate optimizer and some variables to keep track of
@@ -846,6 +847,9 @@ def main_train(kwargs):
                 eval_env=eval_env,
             ),
         )
+        if int(kwargs.get("checkpoint_every") or 0) > 0:
+            # keep the untrained network as the reference snapshot
+            run_manager.save_checkpoint_snapshot(run_dir, 0)
     if managed_run and resume_managed:
         (
             start_update,
@@ -901,7 +905,7 @@ def main_train(kwargs):
         
         if epoch % kwargs["eval_freq"] == 0:
             with torch.no_grad():
-                if task == "abcd_fmri":
+                if task in pysta.tasks.ABCD_TASKS:
                     loss, acc, metrics = _evaluate_abcd(
                         rnn,
                         eval_env,
@@ -914,9 +918,16 @@ def main_train(kwargs):
                 else:
                     # Preserve the original same-environment evaluation.
                     loss, acc = rnn.eval(num_eval = kwargs["num_eval"])
+                    metrics = {
+                        "epoch": epoch,
+                        "update": epoch,
+                        "loss": float(loss),
+                        "accuracy": float(acc),
+                        "num_eval_batches": int(kwargs["num_eval"]),
+                    }
                 all_losses.append(loss)
                 all_accs.append(acc)
-                if task == "abcd_fmri":
+                if task in pysta.tasks.ABCD_TASKS:
                     checkpoint_is_better = _validation_checkpoint_is_better(
                         acc,
                         loss,
@@ -928,7 +939,7 @@ def main_train(kwargs):
                     checkpoint_is_better = loss <= best_loss
                 if checkpoint_is_better:
                     best_loss = loss
-                    if task == "abcd_fmri":
+                    if task in pysta.tasks.ABCD_TASKS:
                         best_accuracy = (
                             -np.inf if np.isnan(float(acc)) else float(acc)
                         )
@@ -972,7 +983,7 @@ def main_train(kwargs):
                 
                 if kwargs["save_results"]:
                     if not managed_run:
-                        pickle.dump({"epoch": epoch, "loss": all_losses, "accs": all_accs, "eval_metrics": eval_metrics, "evaluation_mode": evaluation_mode if task == "abcd_fmri" else None, "fmri_factorial_metrics": fmri_factorial_metrics, "rnn": rnn, "best_loss": best_loss, "kwargs": kwargs, "optim": optim}, open(f"{savename}.p", "wb"))
+                        pickle.dump({"epoch": epoch, "loss": all_losses, "accs": all_accs, "eval_metrics": eval_metrics, "evaluation_mode": evaluation_mode if task in pysta.tasks.ABCD_TASKS else None, "fmri_factorial_metrics": fmri_factorial_metrics, "rnn": rnn, "best_loss": best_loss, "kwargs": kwargs, "optim": optim}, open(f"{savename}.p", "wb"))
                 
         optim.zero_grad() # reset gradient accumulator
         loss = rnn.forward() # compute loss
@@ -980,9 +991,20 @@ def main_train(kwargs):
         optim.step() # update parameters
 
         completed_updates = epoch + 1
+        # A permanent snapshot is due when a multiple of checkpoint_every
+        # updates has been completed.  That is the state evaluated by the
+        # validation labelled with the same update number (validation at
+        # update u runs before training step u), so snapshot and validation
+        # row describe the same network.  latest.pt is written at that moment
+        # too, which keeps the snapshot a complete resumable checkpoint.
+        snapshot_every = int(kwargs.get("checkpoint_every") or 0)
+        snapshot_due = (
+            managed_run and snapshot_every > 0 and completed_updates % snapshot_every == 0
+        )
         if managed_run and (
             epoch % kwargs["eval_freq"] == 0
             or completed_updates == kwargs["num_epochs"]
+            or snapshot_due
         ):
             run_manager.save_checkpoint(
                 run_dir,
@@ -1000,6 +1022,8 @@ def main_train(kwargs):
                     eval_env=eval_env,
                 ),
             )
+            if snapshot_due:
+                run_manager.save_checkpoint_snapshot(run_dir, completed_updates)
             if validation_history:
                 run_manager.save_validation_curve(
                     run_dir,
@@ -1025,7 +1049,7 @@ def main_train(kwargs):
 
     if kwargs["save_results"]:
         if not managed_run:
-            pickle.dump({"epoch": epoch, "loss": all_losses, "accs": all_accs, "eval_metrics": eval_metrics, "evaluation_mode": evaluation_mode if task == "abcd_fmri" else None, "fmri_factorial_metrics": fmri_factorial_metrics, "rnn": rnn, "best_loss": best_loss, "kwargs": kwargs, "optim": optim}, open(f"{savename}.p", "wb"))
+            pickle.dump({"epoch": epoch, "loss": all_losses, "accs": all_accs, "eval_metrics": eval_metrics, "evaluation_mode": evaluation_mode if task in pysta.tasks.ABCD_TASKS else None, "fmri_factorial_metrics": fmri_factorial_metrics, "rnn": rnn, "best_loss": best_loss, "kwargs": kwargs, "optim": optim}, open(f"{savename}.p", "wb"))
             torch.save(rnn, f"{savename}_final.pt")
 
     return rnn

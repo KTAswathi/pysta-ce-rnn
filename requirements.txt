@@ -12,3 +12,5 @@ torch==2.2.2
 gdist
 nibabel
 nilearn
+
+pyyaml

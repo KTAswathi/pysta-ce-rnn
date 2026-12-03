@@ -56,6 +56,11 @@ GRADED_NOISE_MULTIPLIER_ZONES = ("gradient", "reversed_gradient")
 # H2: reward-clocked content-preserving cyclic transport.  Both act once per
 # reward-dwell event, are content-agnostic, and are disabled at strength 0.
 REWARD_STATE_RESET_PROFILES = ("area25_linear", "reversed_area25_linear")
+# Maze goal/reward-landscape input routing.  "flag" keeps the legacy
+# ``localize_rew_input`` behaviour; the explicit modes mirror the ABCD
+# ``instruction_routing`` choices so the same routing hypothesis can be stated
+# for both tasks (ABCD ignores this knob and uses the environment hook).
+GOAL_INPUT_ROUTING_MODES = ("flag", "local", "global", "opposite")
 _SHIFT_RECURRENT_SEED_OFFSET = 0x53484946545F5631  # "SHIFT_V1"
 _CONDUCTION_SHUFFLE_SEED_OFFSET = 0x44454C41595F5631  # "DELAY_V1"
 SPATIAL_TAU_MODES = ("uniform", "forward", "reversed")
@@ -892,6 +897,7 @@ class LineEmbeddedRNN(VanillaRNN):
         reward_cyclic_transport_displacement=0.5,
         reward_cyclic_transport_mode="gaussian",
         reward_cyclic_transport_slots=4,
+        goal_input_routing="flag",
         **kwargs,
     ):
         # geometry-related hyperparameters
@@ -1066,6 +1072,12 @@ class LineEmbeddedRNN(VanillaRNN):
         self.localize_wall_input = localize_wall_input
         self.local_fraction = local_fraction
         self.readout_mode = readout_mode
+        self.goal_input_routing = str(goal_input_routing)
+        if self.goal_input_routing not in GOAL_INPUT_ROUTING_MODES:
+            raise ValueError(
+                "goal_input_routing must be one of "
+                f"{list(GOAL_INPUT_ROUTING_MODES)}, got {goal_input_routing!r}"
+            )
 
         if self.readout_mode not in ["global", "same_end", "opposite_end"]:
             raise ValueError(
@@ -1099,8 +1111,14 @@ class LineEmbeddedRNN(VanillaRNN):
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
             f"_wall{int(self.localize_wall_input)}"
+            f"{self._goal_routing_name_suffix()}"
             f"_ro{self.readout_mode}"
         )
+
+    def _goal_routing_name_suffix(self):
+        """Suffix for an explicit maze goal routing; empty for the legacy flag."""
+        mode = getattr(self, "goal_input_routing", "flag")
+        return "" if mode == "flag" else f"_goal{mode}"
 
     def _recurrent_name_suffix(self):
         """Identify opt-in recurrence modes without changing legacy names."""
@@ -2176,9 +2194,12 @@ class LineEmbeddedRNN(VanillaRNN):
                     "cortical_input_routing() must expose original MazeEnv groups "
                     f"{sorted(expected_groups)}, got {sorted(inds)}."
                 )
+            goal_mode = getattr(self, "goal_input_routing", "flag")
+            if goal_mode == "flag":
+                goal_mode = "local" if self.localize_rew_input else "global"
             routing = {
                 "loc": "local" if self.localize_loc_input else "global",
-                "goal": "local" if self.localize_rew_input else "global",
+                "goal": goal_mode,
                 "walls": "local" if self.localize_wall_input else "global",
             }
             buffer_names = {
@@ -2616,6 +2637,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         reward_cyclic_transport_displacement=0.5,
         reward_cyclic_transport_mode="gaussian",
         reward_cyclic_transport_slots=4,
+        goal_input_routing="flag",
         **kwargs,
     ):
         self.embedding_name = embedding_name
@@ -2664,6 +2686,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             reward_cyclic_transport_displacement=reward_cyclic_transport_displacement,
             reward_cyclic_transport_mode=reward_cyclic_transport_mode,
             reward_cyclic_transport_slots=reward_cyclic_transport_slots,
+            goal_input_routing=goal_input_routing,
             localize_loc_input=localize_loc_input,
             localize_rew_input=localize_rew_input,
             localize_wall_input=localize_wall_input,
@@ -2697,6 +2720,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             f"_loc{int(self.localize_loc_input)}"
             f"_rew{int(self.localize_rew_input)}"
             f"_wall{int(self.localize_wall_input)}"
+            f"{self._goal_routing_name_suffix()}"
             f"_ro{self.readout_mode}"
             f"_anchor{anchor_str}"
         )

@@ -7,6 +7,7 @@ contract unchanged.
 
 from __future__ import annotations
 
+import shutil
 import copy
 import csv
 import datetime as dt
@@ -34,14 +35,33 @@ RUN_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 # of the immutable configuration identity.
 NON_CONFIG_ARGUMENTS = frozenset(
     {
+        "checkpoint_every",
         "overwrite",
         "prefix",
         "resume",
         "resume_accept_platform_change",
         "run_name",
+        "run_root",
         "save_results",
     }
 )
+
+# Managed runs launched from experiment configurations are kept apart from the
+# established hand-launched folders: models/experiments/<task>/<run>_<hash>/.
+EXPERIMENTS_RUN_ROOT = "experiments"
+
+
+def managed_run_root(task: str, run_root: str | None = None) -> Path:
+    """Relative directory under ``models/`` that holds managed runs."""
+
+    if run_root is None:
+        return Path(str(task))
+    root = Path(str(run_root))
+    if root.is_absolute() or any(part in ("..", "") for part in root.parts) or not root.parts:
+        raise ValueError(
+            f"run_root must be a relative path under models/ without '..', got {run_root!r}"
+        )
+    return root
 
 # Name of the per-run audit file that records every explicitly accepted
 # deviation from the strict resume contract (currently: platform string).
@@ -441,6 +461,25 @@ def derive_runtime_config(
     ):
         if hasattr(env, name):
             result[f"effective_{name}"] = json_safe(getattr(env, name))
+    if not hasattr(env, "configuration_bank"):
+        # Maze facts.  Recorded only for non-ABCD environments so every
+        # established ABCD identity (derived mapping included) is unchanged.
+        for name in (
+            "side_length",
+            "num_locs",
+            "max_steps",
+            "planning_steps",
+            "working_memory",
+            "relative_rew",
+            "rew_landscape",
+            "dynamic_rew",
+            "changing_trial_maze",
+            "changing_trial_rew",
+            "sample_wall_num",
+            "output_format",
+        ):
+            if hasattr(env, name):
+                result[f"effective_{name}"] = json_safe(getattr(env, name))
     if eval_env is not None:
         eval_bank = getattr(eval_env, "configuration_bank", None)
         if eval_bank is not None:
@@ -557,6 +596,21 @@ def build_model_summary(
             "force_optimal": arguments.get("force_optimal"),
         },
         "task": {
+            **(
+                {
+                    "side_length": derived.get("effective_side_length"),
+                    "max_steps": derived.get("effective_max_steps"),
+                    "planning_steps": derived.get("effective_planning_steps"),
+                    "working_memory": derived.get("effective_working_memory"),
+                    "relative_rew": derived.get("effective_relative_rew"),
+                    "rew_landscape": derived.get("effective_rew_landscape"),
+                    "dynamic_rew": derived.get("effective_dynamic_rew"),
+                    "changing_trial_maze": derived.get("effective_changing_trial_maze"),
+                    "output_format": derived.get("effective_output_format"),
+                }
+                if arguments.get("task") == "maze"
+                else {}
+            ),
             "n_loops": derived.get("effective_num_loops"),
             "instruction_repeats": derived.get("effective_instruction_repeats"),
             "base_configuration_seed": base_configuration_seed,
@@ -629,6 +683,11 @@ def build_model_summary(
             "line_decay": arguments.get("line_decay"),
             "line_init_scale": arguments.get("line_init_scale"),
             "readout_mode": arguments.get("readout_mode"),
+            **(
+                {"goal_input_routing": arguments.get("goal_input_routing")}
+                if arguments.get("goal_input_routing", "flag") != "flag"
+                else {}
+            ),
             # Two-port directional family only; historical summaries are
             # unchanged because both entries are omitted at their defaults.
             **(
@@ -711,6 +770,10 @@ def build_training_config(
     # omitted so every established configuration keeps its exact identity.
     if arguments.get("instruction_routing", "local") == "local":
         arguments.pop("instruction_routing", None)
+    # The maze goal-routing counterpart is likewise absent from every
+    # historical configuration while it follows the legacy flag.
+    if arguments.get("goal_input_routing", "flag") == "flag":
+        arguments.pop("goal_input_routing", None)
     if (
         arguments.get("recurrent_mode", "legacy") != "persistent_geodesic_directional"
         and arguments.get("recurrent_direction_bias", 0.0) == 0.0
@@ -1075,13 +1138,20 @@ def prepare_run_directory(
     launch_controls: Mapping[str, Any],
     resume: bool,
     repo_root: Path | str | None = None,
+    run_root: str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Create or validate one immutable managed run directory."""
     run_name = validate_run_name(run_name)
     training_config = normalize_training_config(training_config)
     full_hash = experiment_config_hash(training_config)
     short_hash = full_hash[:SHORT_HASH_LENGTH]
-    parent = Path(basedir).resolve() / "models" / "abcd_fmri"
+    # Managed runs live under models/<task>/ unless a run_root launch control
+    # names another directory under models/; the established ABCD layout and
+    # every run identity are unchanged either way.
+    task_name = str(training_config.get("arguments", {}).get("task", "abcd_fmri"))
+    if run_root is None:
+        run_root = launch_controls.get("run_root") if launch_controls else None
+    parent = Path(basedir).resolve() / "models" / managed_run_root(task_name, run_root)
     run_dir = parent / f"{run_name}_{short_hash}"
     config_path = run_dir / "config.yaml"
     repo_root = Path(repo_root if repo_root is not None else basedir).resolve()
@@ -1351,6 +1421,22 @@ def save_checkpoint(run_dir: Path, payload: Mapping[str, Any]) -> Path:
     path = Path(run_dir) / "checkpoints" / f"{kind}.pt"
     _atomic_torch_save(path, payload)
     return path
+
+
+def save_checkpoint_snapshot(run_dir: Path, completed_updates: int) -> Path:
+    """Keep a permanent copy of the just-written latest.pt for this update.
+
+    Snapshots are full resumable-format checkpoints (model, optimizer, RNG
+    and environment state) under checkpoints/snapshots/update_<n>.pt; they
+    are never read by resume and never overwritten by later updates.
+    """
+    source = Path(run_dir) / "checkpoints" / "latest.pt"
+    target = Path(run_dir) / "checkpoints" / "snapshots" / f"update_{int(completed_updates):07d}.pt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".pt.tmp")
+    shutil.copy2(source, temporary)
+    os.replace(temporary, target)
+    return target
 
 
 def load_latest_checkpoint(
