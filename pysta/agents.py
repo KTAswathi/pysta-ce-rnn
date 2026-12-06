@@ -1,4 +1,5 @@
 
+import math
 import numpy as np
 import pickle
 import torch
@@ -63,9 +64,22 @@ REWARD_STATE_RESET_PROFILES = ("area25_linear", "reversed_area25_linear")
 GOAL_INPUT_ROUTING_MODES = ("flag", "local", "global", "opposite")
 _SHIFT_RECURRENT_SEED_OFFSET = 0x53484946545F5631  # "SHIFT_V1"
 _CONDUCTION_SHUFFLE_SEED_OFFSET = 0x44454C41595F5631  # "DELAY_V1"
+_INH_SHUFFLE_SEED_OFFSET = 0x494E4849425F5631  # "INHIB_V1"
 SPATIAL_TAU_MODES = ("uniform", "forward", "reversed")
 SPATIAL_TAU_MIN_FACTOR = 0.6
 SPATIAL_TAU_MAX_FACTOR = 1.4
+SPATIAL_TAU_SPACINGS = ("linear", "log")
+SPATIAL_TAU_ASSIGNMENTS = ("rank", "distance")
+SPATIAL_TAU_NOISE_SCALINGS = ("inverse_tau", "sqrt_inverse_tau")
+DIST_REG_NORMS = ("l1", "l2")
+INTER_TIMESCALE_INHIBITION_DIRECTIONS = (
+    "ventral_to_dorsal",
+    "dorsal_to_ventral",
+    "symmetric",
+    "shuffled",
+)
+INTER_TIMESCALE_INHIBITION_BASES = ("anchor_distance", "timescale")
+INTER_TIMESCALE_INHIBITION_MODES = ("fixed_kernel", "learned_nonneg")
 
 _LOWRANK_RECURRENT_SEED_OFFSET = 0x4C4F5752414E4B
 
@@ -864,6 +878,8 @@ class LineEmbeddedRNN(VanillaRNN):
         r_reg=1e-3,
         nonlin_output=False,
         dist_reg=1e-7,
+        dist_reg_power=1.0,
+        dist_reg_norm="l1",
         line_decay=0.12,
         line_init_scale=1.5,
         use_local_init=True,
@@ -873,6 +889,11 @@ class LineEmbeddedRNN(VanillaRNN):
         recurrent_global_alpha=0.0,
         recurrent_global_local_rms_ratio=0.0,
         spatial_tau_mode="uniform",
+        spatial_tau_min_factor=SPATIAL_TAU_MIN_FACTOR,
+        spatial_tau_max_factor=SPATIAL_TAU_MAX_FACTOR,
+        spatial_tau_spacing="linear",
+        spatial_tau_assignment="rank",
+        spatial_tau_noise_scaling="inverse_tau",
         localize_loc_input=False,
         localize_rew_input=False,
         localize_wall_input=False,
@@ -891,6 +912,11 @@ class LineEmbeddedRNN(VanillaRNN):
         divisive_normalization_radius=0.29,
         adaptation_strength=0.0,
         adaptation_tau=50.0,
+        inter_timescale_inhibition_strength=0.0,
+        inter_timescale_inhibition_radius=0.29,
+        inter_timescale_inhibition_direction="ventral_to_dorsal",
+        inter_timescale_inhibition_basis="anchor_distance",
+        inter_timescale_inhibition_mode="fixed_kernel",
         reward_state_reset_strength=0.0,
         reward_state_reset_profile="area25_linear",
         reward_cyclic_transport_strength=0.0,
@@ -902,6 +928,16 @@ class LineEmbeddedRNN(VanillaRNN):
     ):
         # geometry-related hyperparameters
         self.dist_reg = dist_reg
+        self.dist_reg_power = float(dist_reg_power)
+        self.dist_reg_norm = str(dist_reg_norm)
+        if not math.isfinite(self.dist_reg_power) or self.dist_reg_power <= 0.0:
+            raise ValueError(
+                f"dist_reg_power must be finite and > 0, got {dist_reg_power!r}"
+            )
+        if self.dist_reg_norm not in DIST_REG_NORMS:
+            raise ValueError(
+                f"dist_reg_norm must be one of {list(DIST_REG_NORMS)}, got {dist_reg_norm!r}"
+            )
         self.line_decay = line_decay
         self.line_init_scale = line_init_scale
         self.use_local_init = use_local_init
@@ -913,6 +949,41 @@ class LineEmbeddedRNN(VanillaRNN):
             recurrent_global_local_rms_ratio
         )
         self.spatial_tau_mode = str(spatial_tau_mode)
+        self.spatial_tau_min_factor = float(spatial_tau_min_factor)
+        self.spatial_tau_max_factor = float(spatial_tau_max_factor)
+        self.spatial_tau_spacing = str(spatial_tau_spacing)
+        self.spatial_tau_assignment = str(spatial_tau_assignment)
+        self.spatial_tau_noise_scaling = str(spatial_tau_noise_scaling)
+        if not math.isfinite(self.spatial_tau_min_factor) or self.spatial_tau_min_factor <= 0.0:
+            raise ValueError(
+                f"spatial_tau_min_factor must be finite and > 0, got {spatial_tau_min_factor!r}"
+            )
+        if (
+            not math.isfinite(self.spatial_tau_max_factor)
+            or self.spatial_tau_max_factor < self.spatial_tau_min_factor
+        ):
+            raise ValueError(
+                f"spatial_tau_max_factor must be finite and >= spatial_tau_min_factor, got {spatial_tau_max_factor!r}"
+            )
+        if self.spatial_tau_spacing not in SPATIAL_TAU_SPACINGS:
+            raise ValueError(
+                f"spatial_tau_spacing must be one of {list(SPATIAL_TAU_SPACINGS)}, got {spatial_tau_spacing!r}"
+            )
+        if self.spatial_tau_assignment not in SPATIAL_TAU_ASSIGNMENTS:
+            raise ValueError(
+                f"spatial_tau_assignment must be one of {list(SPATIAL_TAU_ASSIGNMENTS)}, got {spatial_tau_assignment!r}"
+            )
+        if self.spatial_tau_noise_scaling not in SPATIAL_TAU_NOISE_SCALINGS:
+            raise ValueError(
+                f"spatial_tau_noise_scaling must be one of {list(SPATIAL_TAU_NOISE_SCALINGS)}, got {spatial_tau_noise_scaling!r}"
+            )
+        if self.spatial_tau_mode != "uniform":
+            tau_val = float(kwargs.get("tau", 1))
+            if not math.isfinite(tau_val) or self.spatial_tau_min_factor * tau_val < 1.0:
+                raise ValueError(
+                    "spatial_tau_min_factor * tau must be >= 1.0 when spatial_tau_mode != 'uniform', "
+                    f"got {self.spatial_tau_min_factor * tau_val!r}"
+                )
         self.recurrent_direction_bias = float(recurrent_direction_bias)
         # optional conveyor-belt mechanisms (all disabled at their defaults)
         self.reward_gated_shift = bool(reward_gated_shift)
@@ -935,6 +1006,21 @@ class LineEmbeddedRNN(VanillaRNN):
         self.divisive_normalization_radius = float(divisive_normalization_radius)
         self.adaptation_strength = float(adaptation_strength)
         self.adaptation_tau = float(adaptation_tau)
+        self.inter_timescale_inhibition_strength = float(
+            inter_timescale_inhibition_strength
+        )
+        self.inter_timescale_inhibition_radius = float(
+            inter_timescale_inhibition_radius
+        )
+        self.inter_timescale_inhibition_direction = str(
+            inter_timescale_inhibition_direction
+        )
+        self.inter_timescale_inhibition_basis = str(
+            inter_timescale_inhibition_basis
+        )
+        self.inter_timescale_inhibition_mode = str(
+            inter_timescale_inhibition_mode
+        )
         self._validate_optional_mechanisms()
 
         if self.recurrent_mode not in RECURRENT_MODES:
@@ -1104,6 +1190,7 @@ class LineEmbeddedRNN(VanillaRNN):
         return (
             f"{basename}/N{self.Nrec}_{nonlin_str}"
             f"_line_ld{self.line_decay}_dr{self.dist_reg}"
+            f"{self._dist_reg_name_suffix()}"
             f"{recurrence_str}"
             f"{spatial_tau_str}"
             f"{mechanism_str}"
@@ -1114,6 +1201,19 @@ class LineEmbeddedRNN(VanillaRNN):
             f"{self._goal_routing_name_suffix()}"
             f"_ro{self.readout_mode}"
         )
+
+    def _dist_reg_name_suffix(self):
+        """Identify non-legacy distance regularisation power/norm without changing legacy names."""
+        if float(getattr(self, "dist_reg", 0.0)) == 0.0:
+            return ""
+        power = float(getattr(self, "dist_reg_power", 1.0))
+        norm = str(getattr(self, "dist_reg_norm", "l1"))
+        parts = []
+        if power != 1.0:
+            parts.append(f"_drp{power}")
+        if norm != "l1":
+            parts.append(f"_drn{norm}")
+        return "".join(parts)
 
     def _goal_routing_name_suffix(self):
         """Suffix for an explicit maze goal routing; empty for the legacy flag."""
@@ -1146,7 +1246,29 @@ class LineEmbeddedRNN(VanillaRNN):
         """Identify the opt-in tau gradient without changing legacy names."""
 
         mode = getattr(self, "spatial_tau_mode", "uniform")
-        return "" if mode == "uniform" else f"_stau{mode}"
+        if mode == "uniform":
+            return ""
+        suffix = f"_stau{mode}"
+        min_factor = float(
+            getattr(self, "spatial_tau_min_factor", SPATIAL_TAU_MIN_FACTOR)
+        )
+        max_factor = float(
+            getattr(self, "spatial_tau_max_factor", SPATIAL_TAU_MAX_FACTOR)
+        )
+        spacing = str(getattr(self, "spatial_tau_spacing", "linear"))
+        assignment = str(getattr(self, "spatial_tau_assignment", "rank"))
+        noise_scaling = str(
+            getattr(self, "spatial_tau_noise_scaling", "inverse_tau")
+        )
+        if min_factor != SPATIAL_TAU_MIN_FACTOR or max_factor != SPATIAL_TAU_MAX_FACTOR:
+            suffix += f"_r{min_factor}-{max_factor}"
+        if spacing != "linear":
+            suffix += f"_{spacing}"
+        if assignment != "rank":
+            suffix += f"_{assignment}"
+        if noise_scaling != "inverse_tau":
+            suffix += f"_{noise_scaling}"
+        return suffix
 
     # ------------------------------------------------------------------
     # optional conveyor-belt mechanisms
@@ -1248,6 +1370,64 @@ class LineEmbeddedRNN(VanillaRNN):
             )
         self.adaptation_enabled = adaptation > 0.0
 
+        inh_strength = self.inter_timescale_inhibition_strength
+        if not np.isfinite(inh_strength) or inh_strength < 0.0:
+            raise ValueError(
+                "inter_timescale_inhibition_strength must be finite and non-negative "
+                f"(0 disables inter-timescale inhibition), got {inh_strength!r}"
+            )
+        if not np.isfinite(self.inter_timescale_inhibition_radius):
+            raise ValueError(
+                "inter_timescale_inhibition_radius must be finite, "
+                f"got {self.inter_timescale_inhibition_radius!r}"
+            )
+        if (
+            self.inter_timescale_inhibition_direction
+            not in INTER_TIMESCALE_INHIBITION_DIRECTIONS
+        ):
+            raise ValueError(
+                "inter_timescale_inhibition_direction must be one of "
+                f"{list(INTER_TIMESCALE_INHIBITION_DIRECTIONS)}, "
+                f"got {self.inter_timescale_inhibition_direction!r}"
+            )
+        if (
+            self.inter_timescale_inhibition_basis
+            not in INTER_TIMESCALE_INHIBITION_BASES
+        ):
+            raise ValueError(
+                "inter_timescale_inhibition_basis must be one of "
+                f"{list(INTER_TIMESCALE_INHIBITION_BASES)}, "
+                f"got {self.inter_timescale_inhibition_basis!r}"
+            )
+        if (
+            self.inter_timescale_inhibition_mode
+            not in INTER_TIMESCALE_INHIBITION_MODES
+        ):
+            raise ValueError(
+                "inter_timescale_inhibition_mode must be one of "
+                f"{list(INTER_TIMESCALE_INHIBITION_MODES)}, "
+                f"got {self.inter_timescale_inhibition_mode!r}"
+            )
+        self.inter_timescale_inhibition_enabled = inh_strength > 0.0
+        if self.inter_timescale_inhibition_enabled:
+            if getattr(self, "classname", None) != "CorticallyEmbeddedRNN":
+                raise ValueError(
+                    "inter_timescale_inhibition requires model_type=corticallyembedded"
+                )
+            if self.inter_timescale_inhibition_radius <= 0.0:
+                raise ValueError(
+                    "inter_timescale_inhibition_radius must be > 0 when strength > 0, "
+                    f"got {self.inter_timescale_inhibition_radius!r}"
+                )
+            if (
+                self.inter_timescale_inhibition_basis == "timescale"
+                and self.spatial_tau_mode == "uniform"
+            ):
+                raise ValueError(
+                    "inter_timescale_inhibition_basis='timescale' requires "
+                    "spatial_tau_mode != 'uniform' when strength > 0"
+                )
+
         reset_strength = self.reward_state_reset_strength
         if not np.isfinite(reset_strength) or not 0.0 <= reset_strength <= 1.0:
             raise ValueError(
@@ -1295,6 +1475,7 @@ class LineEmbeddedRNN(VanillaRNN):
                     self.reward_state_reset_enabled or self.conduction_delays_enabled
                     or self.reward_gated_shift_enabled or self.noise_multiplier_enabled
                     or self.adaptation_enabled or self.divisive_normalization_enabled
+                    or self.inter_timescale_inhibition_enabled
                     or self.spatial_tau_mode != "uniform"
                 )
                 if incompatible:
@@ -1329,6 +1510,14 @@ class LineEmbeddedRNN(VanillaRNN):
             )
         if getattr(self, "adaptation_enabled", False):
             parts.append(f"_sfa{self.adaptation_strength}_ta{self.adaptation_tau}")
+        if getattr(self, "inter_timescale_inhibition_enabled", False):
+            parts.append(
+                f"_inh{self.inter_timescale_inhibition_strength}"
+                f"_r{self.inter_timescale_inhibition_radius}"
+                f"_{self.inter_timescale_inhibition_direction}"
+                f"_{self.inter_timescale_inhibition_basis}"
+                f"_{self.inter_timescale_inhibition_mode}"
+            )
         if getattr(self, "reward_state_reset_enabled", False):
             profile = self.reward_state_reset_profile
             parts.append(
@@ -1464,6 +1653,64 @@ class LineEmbeddedRNN(VanillaRNN):
                 pool = torch.ones_like(self.distance_matrix)
             pool = pool / pool.sum(dim=1, keepdim=True)
             self.register_buffer("divisive_pool_kernel", pool.detach().clone())
+
+        if getattr(self, "inter_timescale_inhibition_enabled", False):
+            basis = self.inter_timescale_inhibition_basis
+            direction = self.inter_timescale_inhibition_direction
+            if basis == "timescale":
+                if not hasattr(self, "tau_per_unit"):
+                    raise ValueError(
+                        "inter_timescale_inhibition_basis='timescale' requires "
+                        "nonuniform spatial_tau_mode (tau_per_unit buffer)"
+                    )
+                coord = self.tau_per_unit
+            else:
+                try:
+                    coord = self._anchor_axis_distance()
+                except ValueError as error:
+                    raise ValueError(
+                        "inter_timescale_inhibition requires a cortical embedding "
+                        "with fixed anatomical anchor_unit_indices.npy"
+                    ) from error
+            off_diag = ~torch.eye(
+                self.Nrec,
+                dtype=torch.bool,
+                device=self.distance_matrix.device,
+            )
+            if direction in ("ventral_to_dorsal", "shuffled"):
+                mask_dir = (coord[None, :] < coord[:, None]) & off_diag
+            elif direction == "dorsal_to_ventral":
+                mask_dir = (coord[None, :] > coord[:, None]) & off_diag
+            else:
+                mask_dir = off_diag
+            raw_kernel = torch.exp(
+                -self.distance_matrix / self.inter_timescale_inhibition_radius
+            ) * mask_dir.to(self.distance_matrix.dtype)
+            row_sums = raw_kernel.sum(dim=1)
+            positive_rows = row_sums > 0.0
+            if not torch.any(positive_rows):
+                raise ValueError(
+                    "inter_timescale_inhibition kernel has no positive entries"
+                )
+            k_inh = (raw_kernel / row_sums[positive_rows].mean()).to(locality.dtype)
+            if direction == "shuffled":
+                generator = self._dedicated_generator(_INH_SHUFFLE_SEED_OFFSET)
+                perm = torch.randperm(
+                    self.Nrec, generator=generator, device="cpu"
+                ).to(k_inh.device)
+                k_inh = k_inh[perm][:, perm]
+            self.register_buffer("K_inh", k_inh.detach().clone())
+            if self.inter_timescale_inhibition_mode == "learned_nonneg":
+                init_val = math.log(math.e - 1.0)
+                self.V_inh_raw = nn.Parameter(
+                    torch.full(
+                        (self.Nrec, self.Nrec),
+                        init_val,
+                        dtype=locality.dtype,
+                        device=locality.device,
+                    ),
+                    requires_grad=True,
+                )
 
         reset_enabled = getattr(self, "reward_state_reset_enabled", False)
         transport_enabled = getattr(self, "reward_cyclic_transport_enabled", False)
@@ -1734,10 +1981,10 @@ class LineEmbeddedRNN(VanillaRNN):
         """Create the fixed per-unit tau profile for the cortical experiment.
 
         Units are ordered by their mean normalized geodesic distance to every
-        unit in the fixed anatomical Area-25-facing seed.  Ranking (rather
-        than linearly rescaling the skewed distance values) fixes the marginal
-        tau distribution across embeddings and makes the reversed condition
-        an exact polarity control.
+        unit in the fixed anatomical Area-25-facing seed.  Legacy settings use
+        rank ordering with linear spacing over [0.6*tau, 1.4*tau]; extended
+        options allow custom min/max factors, log spacing, and distance-based
+        interpolation.
         """
 
         mode = getattr(self, "spatial_tau_mode", "uniform")
@@ -1756,6 +2003,26 @@ class LineEmbeddedRNN(VanillaRNN):
                 f"got {self.tau!r}"
             )
 
+        min_factor = float(
+            getattr(self, "spatial_tau_min_factor", SPATIAL_TAU_MIN_FACTOR)
+        )
+        max_factor = float(
+            getattr(self, "spatial_tau_max_factor", SPATIAL_TAU_MAX_FACTOR)
+        )
+        spacing = str(getattr(self, "spatial_tau_spacing", "linear"))
+        assignment = str(getattr(self, "spatial_tau_assignment", "rank"))
+        min_tau = min_factor * float(self.tau)
+        max_tau = max_factor * float(self.tau)
+        if min_tau < 1.0:
+            raise ValueError(
+                "spatial_tau_min_factor * tau must be >= 1.0 when "
+                f"spatial_tau_mode != 'uniform', got {min_tau!r}"
+            )
+        if max_tau < min_tau:
+            raise ValueError(
+                "spatial_tau_max_factor must be >= spatial_tau_min_factor"
+            )
+
         anchor_units = torch.as_tensor(
             self.anatomical_anchor_unit_indices,
             dtype=torch.long,
@@ -1764,31 +2031,80 @@ class LineEmbeddedRNN(VanillaRNN):
         if anchor_units.numel() == 0:
             raise ValueError("The anatomical Area-25 anchor seed is empty")
         anchor_distance = self.distance_matrix[:, anchor_units].mean(dim=1)
-        distance_order = torch.argsort(anchor_distance, stable=True)
+        dtype = self.distance_matrix.dtype
+        device = self.distance_matrix.device
 
-        ordered_tau = torch.linspace(
-            SPATIAL_TAU_MIN_FACTOR * float(self.tau),
-            SPATIAL_TAU_MAX_FACTOR * float(self.tau),
-            steps=self.Nrec,
-            dtype=self.distance_matrix.dtype,
-            device=self.distance_matrix.device,
+        if assignment == "rank":
+            distance_order = torch.argsort(anchor_distance, stable=True)
+            if spacing == "linear":
+                ordered_tau = torch.linspace(
+                    min_tau,
+                    max_tau,
+                    steps=self.Nrec,
+                    dtype=dtype,
+                    device=device,
+                )
+            elif spacing == "log":
+                ordered_tau = torch.exp(
+                    torch.linspace(
+                        math.log(min_tau),
+                        math.log(max_tau),
+                        steps=self.Nrec,
+                        dtype=dtype,
+                        device=device,
+                    )
+                )
+            else:
+                raise ValueError(f"Unknown spatial_tau_spacing: {spacing!r}")
+            if mode == "reversed":
+                ordered_tau = ordered_tau.flip(0)
+            tau_per_unit = torch.empty_like(ordered_tau)
+            tau_per_unit[distance_order] = ordered_tau
+        elif assignment == "distance":
+            span = anchor_distance.max() - anchor_distance.min()
+            if not torch.isfinite(span) or span <= 0.0:
+                raise ValueError(
+                    "spatial_tau_assignment='distance' requires units at "
+                    "distinct normalized seed distances"
+                )
+            fraction = (anchor_distance - anchor_distance.min()) / span
+            if mode == "reversed":
+                fraction = 1.0 - fraction
+            if spacing == "linear":
+                tau_per_unit = min_tau + (max_tau - min_tau) * fraction
+            elif spacing == "log":
+                tau_per_unit = torch.exp(
+                    math.log(min_tau)
+                    + (math.log(max_tau) - math.log(min_tau)) * fraction
+                )
+            else:
+                raise ValueError(f"Unknown spatial_tau_spacing: {spacing!r}")
+            tau_per_unit = tau_per_unit.to(dtype=dtype, device=device)
+        else:
+            raise ValueError(f"Unknown spatial_tau_assignment: {assignment!r}")
+
+        is_legacy_profile = (
+            min_factor == SPATIAL_TAU_MIN_FACTOR
+            and max_factor == SPATIAL_TAU_MAX_FACTOR
+            and spacing == "linear"
+            and assignment == "rank"
         )
-        if mode == "reversed":
-            ordered_tau = ordered_tau.flip(0)
-
-        tau_per_unit = torch.empty_like(ordered_tau)
-        tau_per_unit[distance_order] = ordered_tau
-        if not torch.isclose(
-            tau_per_unit.mean(),
-            torch.as_tensor(
-                self.tau,
-                dtype=tau_per_unit.dtype,
-                device=tau_per_unit.device,
-            ),
-            rtol=0.0,
-            atol=8.0 * torch.finfo(tau_per_unit.dtype).eps,
-        ):
-            raise RuntimeError("Spatial tau profile does not preserve mean tau")
+        if is_legacy_profile:
+            if not torch.isclose(
+                tau_per_unit.mean(),
+                torch.as_tensor(
+                    self.tau,
+                    dtype=tau_per_unit.dtype,
+                    device=tau_per_unit.device,
+                ),
+                rtol=0.0,
+                atol=8.0 * torch.finfo(tau_per_unit.dtype).eps,
+            ):
+                raise RuntimeError("Spatial tau profile does not preserve mean tau")
+        if not torch.isfinite(tau_per_unit).all() or torch.any(tau_per_unit <= 0.0):
+            raise RuntimeError(
+                "Spatial tau profile must be strictly positive and finite"
+            )
         self.register_buffer("tau_per_unit", tau_per_unit.detach().clone())
 
     def _initialise_recurrent_weights(self, locality):
@@ -2132,6 +2448,30 @@ class LineEmbeddedRNN(VanillaRNN):
         """Diagnostic alias for the current effective recurrent matrix."""
 
         return self.effective_recurrent_weight()
+
+    def effective_inter_timescale_inhibition_weight(self) -> torch.Tensor | None:
+        """Return non-negative inhibitory coupling strength * W_inh, or None when disabled."""
+
+        if not getattr(self, "inter_timescale_inhibition_enabled", False):
+            return None
+        strength = float(self.inter_timescale_inhibition_strength)
+        if (
+            getattr(self, "inter_timescale_inhibition_mode", "fixed_kernel")
+            == "learned_nonneg"
+        ):
+            w_inh = self.K_inh * F.softplus(self.V_inh_raw)
+        else:
+            w_inh = self.K_inh
+        return strength * w_inh
+
+    def effective_net_recurrent_weight(self) -> torch.Tensor:
+        """Return net recurrent coupling W_rec_eff - strength * W_inh."""
+
+        w_rec = self.effective_recurrent_weight()
+        w_inh = self.effective_inter_timescale_inhibition_weight()
+        if w_inh is None:
+            return w_rec
+        return w_rec - w_inh
 
     @property
     def Wrec_local_effective(self):
@@ -2483,6 +2823,10 @@ class LineEmbeddedRNN(VanillaRNN):
                 # expressions below stay literal
                 rec_inp = rec_inp - self.adaptation_strength * self.adaptation
 
+            inh_weight = self.effective_inter_timescale_inhibition_weight()
+            if inh_weight is not None:
+                rec_inp = rec_inp - (inh_weight @ self.r)
+
             if getattr(self, "spatial_tau_mode", "uniform") == "uniform":
                 # Preserve the literal established scalar update for every
                 # existing model/configuration, including old whole objects
@@ -2492,8 +2836,17 @@ class LineEmbeddedRNN(VanillaRNN):
                 )
             else:
                 inverse_tau = self.tau_per_unit.reciprocal()[None, :, None]
+                if (
+                    getattr(self, "spatial_tau_noise_scaling", "inverse_tau")
+                    == "sqrt_inverse_tau"
+                ):
+                    step_noise = rec_noise * torch.sqrt(
+                        self.tau_per_unit / float(self.tau)
+                    )[None, :, None]
+                else:
+                    step_noise = rec_noise
                 self.z = (1 - inverse_tau) * self.z + inverse_tau * (
-                    rec_inp + ff_inp + recurrent_bias + rec_noise
+                    rec_inp + ff_inp + recurrent_bias + step_noise
                 )
 
             self.r = self.phi(self.z)
@@ -2580,9 +2933,20 @@ class LineEmbeddedRNN(VanillaRNN):
             recurrent_weight = self.effective_recurrent_weight()
 
         # distance penalty on the matrix used by recurrent dynamics
-        dist_loss = self.dist_reg * (
-            torch.abs(recurrent_weight) * self.distance_matrix
-        ).sum()
+        dist_power = float(getattr(self, "dist_reg_power", 1.0))
+        dist_norm = str(getattr(self, "dist_reg_norm", "l1"))
+        if dist_power == 1.0:
+            dist_weight = self.distance_matrix
+        else:
+            dist_weight = self.distance_matrix.pow(dist_power)
+        if dist_norm == "l1":
+            weight_term = torch.abs(recurrent_weight)
+        elif dist_norm == "l2":
+            weight_term = torch.square(recurrent_weight)
+        else:
+            raise ValueError(f"Unknown dist_reg_norm: {dist_norm!r}")
+
+        dist_loss = self.dist_reg * (weight_term * dist_weight).sum()
 
         return l2_loss + dist_loss
 
@@ -2600,6 +2964,8 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         r_reg=1e-3,
         nonlin_output=False,
         dist_reg=1e-7,
+        dist_reg_power=1.0,
+        dist_reg_norm="l1",
         line_decay=0.12,
         line_init_scale=1.5,
         use_local_init=True,
@@ -2609,6 +2975,11 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         recurrent_global_alpha=0.0,
         recurrent_global_local_rms_ratio=0.0,
         spatial_tau_mode="uniform",
+        spatial_tau_min_factor=SPATIAL_TAU_MIN_FACTOR,
+        spatial_tau_max_factor=SPATIAL_TAU_MAX_FACTOR,
+        spatial_tau_spacing="linear",
+        spatial_tau_assignment="rank",
+        spatial_tau_noise_scaling="inverse_tau",
         localize_loc_input=False,
         localize_rew_input=False,
         localize_wall_input=False,
@@ -2631,6 +3002,11 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
         divisive_normalization_radius=0.29,
         adaptation_strength=0.0,
         adaptation_tau=50.0,
+        inter_timescale_inhibition_strength=0.0,
+        inter_timescale_inhibition_radius=0.29,
+        inter_timescale_inhibition_direction="ventral_to_dorsal",
+        inter_timescale_inhibition_basis="anchor_distance",
+        inter_timescale_inhibition_mode="fixed_kernel",
         reward_state_reset_strength=0.0,
         reward_state_reset_profile="area25_linear",
         reward_cyclic_transport_strength=0.0,
@@ -2656,6 +3032,8 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             r_reg=r_reg,
             nonlin_output=nonlin_output,
             dist_reg=dist_reg,
+            dist_reg_power=dist_reg_power,
+            dist_reg_norm=dist_reg_norm,
             line_decay=line_decay,
             line_init_scale=line_init_scale,
             use_local_init=use_local_init,
@@ -2667,6 +3045,11 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
                 recurrent_global_local_rms_ratio
             ),
             spatial_tau_mode=spatial_tau_mode,
+            spatial_tau_min_factor=spatial_tau_min_factor,
+            spatial_tau_max_factor=spatial_tau_max_factor,
+            spatial_tau_spacing=spatial_tau_spacing,
+            spatial_tau_assignment=spatial_tau_assignment,
+            spatial_tau_noise_scaling=spatial_tau_noise_scaling,
             recurrent_direction_bias=recurrent_direction_bias,
             reward_gated_shift=reward_gated_shift,
             reward_gated_shift_bias=reward_gated_shift_bias,
@@ -2680,6 +3063,11 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             divisive_normalization_radius=divisive_normalization_radius,
             adaptation_strength=adaptation_strength,
             adaptation_tau=adaptation_tau,
+            inter_timescale_inhibition_strength=inter_timescale_inhibition_strength,
+            inter_timescale_inhibition_radius=inter_timescale_inhibition_radius,
+            inter_timescale_inhibition_direction=inter_timescale_inhibition_direction,
+            inter_timescale_inhibition_basis=inter_timescale_inhibition_basis,
+            inter_timescale_inhibition_mode=inter_timescale_inhibition_mode,
             reward_state_reset_strength=reward_state_reset_strength,
             reward_state_reset_profile=reward_state_reset_profile,
             reward_cyclic_transport_strength=reward_cyclic_transport_strength,
@@ -2713,6 +3101,7 @@ class CorticallyEmbeddedRNN(LineEmbeddedRNN):
             f"{basename}/N{self.Nrec}_{nonlin_str}"
             f"_cortical_{self.embedding_name}_eseed{self.embedding_seed}"
             f"_ld{self.line_decay}_dr{self.dist_reg}"
+            f"{self._dist_reg_name_suffix()}"
             f"{recurrence_str}"
             f"{spatial_tau_str}"
             f"{mechanism_str}"

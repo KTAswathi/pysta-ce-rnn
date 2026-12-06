@@ -120,9 +120,54 @@ def parse_args(**kwargs):
         help=_tagged(
             ABCD_CORTICAL,
             "fixed Area-25-distance timescale assignment: uniform keeps the "
-            "legacy scalar tau; forward assigns 0.6*tau to 1.4*tau from "
-            "Area-25-near to far, and reversed assigns the same values in "
+            "legacy scalar tau; forward assigns min_factor*tau to max_factor*tau "
+            "from Area-25-near to far, and reversed assigns the same values in "
             "the opposite order",
+        ),
+    )
+    parser.add_argument(
+        '--spatial_tau_min_factor',
+        type=float,
+        default=0.6,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "minimum per-unit timescale factor tau_min / tau (> 0; enforces min_factor * tau >= 1.0 when spatial_tau_mode != uniform)",
+        ),
+    )
+    parser.add_argument(
+        '--spatial_tau_max_factor',
+        type=float,
+        default=1.4,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "maximum per-unit timescale factor tau_max / tau (>= spatial_tau_min_factor)",
+        ),
+    )
+    parser.add_argument(
+        '--spatial_tau_spacing',
+        choices=['linear', 'log'],
+        default='linear',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "spacing of per-unit timescales between min_factor*tau and max_factor*tau: linear or log",
+        ),
+    )
+    parser.add_argument(
+        '--spatial_tau_assignment',
+        choices=['rank', 'distance'],
+        default='rank',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "how per-unit timescales map to Area-25 distance: rank (quantile/rank order) or distance (linear in normalized anchor distance)",
+        ),
+    )
+    parser.add_argument(
+        '--spatial_tau_noise_scaling',
+        choices=['inverse_tau', 'sqrt_inverse_tau'],
+        default='inverse_tau',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "recurrent noise scaling under spatial_tau_mode: inverse_tau (1/tau_i * noise) or sqrt_inverse_tau (1/sqrt(tau * tau_i) * noise)",
         ),
     )
 
@@ -134,6 +179,18 @@ def parse_args(**kwargs):
         help=_tagged(ABCD_AND_MAZE, "RNN type: vanilla, lineembedded, or corticallyembedded (task-conditioned default)"),
     )
     parser.add_argument('--dist_reg', type=float, default=1e-7, help=_tagged(ABCD_EMBEDDED, "distance-weighted recurrent-connection regularisation strength"))
+    parser.add_argument(
+        '--dist_reg_power',
+        type=float,
+        default=1.0,
+        help=_tagged(ABCD_EMBEDDED, "exponent p applied to normalized distance D^p in distance regularisation (> 0)"),
+    )
+    parser.add_argument(
+        '--dist_reg_norm',
+        choices=['l1', 'l2'],
+        default='l1',
+        help=_tagged(ABCD_EMBEDDED, "norm applied to recurrent weights in distance regularisation: l1 (|W_rec|*D^p) or l2 (W_rec^2*D^p)"),
+    )
     parser.add_argument('--use_local_init', default=1, type=int, help=_tagged(ABCD_EMBEDDED, "if true, apply distance-biased recurrent initialisation"))
     parser.add_argument('--line_decay', type=float, default=0.12, help=_tagged(ABCD_EMBEDDED, "distance-decay scale for recurrent initialisation"))
     parser.add_argument('--line_init_scale', type=float, default=1.0, help=_tagged(ABCD_EMBEDDED, "scale of recurrent weights before locality modulation"))
@@ -302,6 +359,51 @@ def parse_args(**kwargs):
             "time constant of the adaptation variable in recurrent microsteps "
             "(10 microsteps = one task event); only used with a positive "
             "--adaptation_strength",
+        ),
+    )
+    parser.add_argument(
+        '--inter_timescale_inhibition_strength',
+        type=float,
+        default=0.0,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "0 disables; otherwise subtractive local asymmetric inhibitory coupling strength",
+        ),
+    )
+    parser.add_argument(
+        '--inter_timescale_inhibition_radius',
+        type=float,
+        default=0.29,
+        help=_tagged(
+            ABCD_CORTICAL,
+            "geodesic e-fold radius in normalized units for inter_timescale_inhibition (default 0.29 = 6 mm on N480)",
+        ),
+    )
+    parser.add_argument(
+        '--inter_timescale_inhibition_direction',
+        choices=['ventral_to_dorsal', 'dorsal_to_ventral', 'symmetric', 'shuffled'],
+        default='ventral_to_dorsal',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "directionality of inter_timescale_inhibition: ventral_to_dorsal (default), dorsal_to_ventral, symmetric, or shuffled",
+        ),
+    )
+    parser.add_argument(
+        '--inter_timescale_inhibition_basis',
+        choices=['anchor_distance', 'timescale'],
+        default='anchor_distance',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "coordinate ordering basis for inter_timescale_inhibition: anchor_distance (default) or timescale (requires nonuniform spatial_tau_mode)",
+        ),
+    )
+    parser.add_argument(
+        '--inter_timescale_inhibition_mode',
+        choices=['fixed_kernel', 'learned_nonneg'],
+        default='fixed_kernel',
+        help=_tagged(
+            ABCD_CORTICAL,
+            "parameterisation of inter_timescale_inhibition: fixed_kernel (default) or learned_nonneg (K_inh * softplus(V_inh_raw))",
         ),
     )
     parser.add_argument(
@@ -554,6 +656,15 @@ def parse_args(**kwargs):
             "and the acceptance is audited in the run's resume_events.json",
         ),
     )
+    parser.add_argument(
+        '--warm_start_checkpoint',
+        default=None,
+        type=str,
+        help=_tagged(
+            ABCD_AND_MAZE,
+            "optional checkpoint path (managed checkpoint or raw state_dict) to warm-start model weights from at update 0 (fresh optimizer; incompatible with --resume 1)",
+        ),
+    )
 
     # ABCD fMRI-task arguments. They are harmless extras for MazeEnv, whose
     # constructor already accepts unused keyword arguments. Configuration
@@ -656,6 +767,105 @@ def parse_args(**kwargs):
         raise ValueError(
             "spatial_tau_mode forward/reversed is available only for "
             "model_type=corticallyembedded"
+        )
+    import math
+    dist_reg_power = float(parameters["dist_reg_power"])
+    if not math.isfinite(dist_reg_power) or dist_reg_power <= 0.0:
+        raise ValueError(
+            f"dist_reg_power must be finite and > 0, got {parameters['dist_reg_power']!r}"
+        )
+    parameters["dist_reg_power"] = dist_reg_power
+    if parameters["dist_reg_norm"] not in {"l1", "l2"}:
+        raise ValueError(
+            f"dist_reg_norm must be 'l1' or 'l2', got {parameters['dist_reg_norm']!r}"
+        )
+    min_factor = float(parameters["spatial_tau_min_factor"])
+    max_factor = float(parameters["spatial_tau_max_factor"])
+    if not math.isfinite(min_factor) or min_factor <= 0.0:
+        raise ValueError(
+            f"spatial_tau_min_factor must be finite and > 0, got {parameters['spatial_tau_min_factor']!r}"
+        )
+    if not math.isfinite(max_factor) or max_factor < min_factor:
+        raise ValueError(
+            f"spatial_tau_max_factor must be finite and >= spatial_tau_min_factor ({min_factor}), got {parameters['spatial_tau_max_factor']!r}"
+        )
+    parameters["spatial_tau_min_factor"] = min_factor
+    parameters["spatial_tau_max_factor"] = max_factor
+    if parameters["spatial_tau_spacing"] not in {"linear", "log"}:
+        raise ValueError(
+            f"spatial_tau_spacing must be 'linear' or 'log', got {parameters['spatial_tau_spacing']!r}"
+        )
+    if parameters["spatial_tau_assignment"] not in {"rank", "distance"}:
+        raise ValueError(
+            f"spatial_tau_assignment must be 'rank' or 'distance', got {parameters['spatial_tau_assignment']!r}"
+        )
+    if parameters["spatial_tau_noise_scaling"] not in {"inverse_tau", "sqrt_inverse_tau"}:
+        raise ValueError(
+            f"spatial_tau_noise_scaling must be 'inverse_tau' or 'sqrt_inverse_tau', got {parameters['spatial_tau_noise_scaling']!r}"
+        )
+    if parameters["spatial_tau_mode"] != "uniform":
+        tau_val = float(parameters["tau"])
+        if not math.isfinite(tau_val) or min_factor * tau_val < 1.0:
+            raise ValueError(
+                f"spatial_tau_min_factor * tau must be >= 1.0 when spatial_tau_mode != 'uniform', got {min_factor * tau_val!r}"
+            )
+    inh_strength = float(parameters["inter_timescale_inhibition_strength"])
+    inh_radius = float(parameters["inter_timescale_inhibition_radius"])
+    if not math.isfinite(inh_strength) or inh_strength < 0.0:
+        raise ValueError(
+            f"inter_timescale_inhibition_strength must be finite and >= 0, got {parameters['inter_timescale_inhibition_strength']!r}"
+        )
+    if not math.isfinite(inh_radius):
+        raise ValueError(
+            f"inter_timescale_inhibition_radius must be finite, got {parameters['inter_timescale_inhibition_radius']!r}"
+        )
+    parameters["inter_timescale_inhibition_strength"] = inh_strength
+    parameters["inter_timescale_inhibition_radius"] = inh_radius
+    if parameters["inter_timescale_inhibition_direction"] not in {
+        "ventral_to_dorsal",
+        "dorsal_to_ventral",
+        "symmetric",
+        "shuffled",
+    }:
+        raise ValueError(
+            f"inter_timescale_inhibition_direction invalid: {parameters['inter_timescale_inhibition_direction']!r}"
+        )
+    if parameters["inter_timescale_inhibition_basis"] not in {
+        "anchor_distance",
+        "timescale",
+    }:
+        raise ValueError(
+            f"inter_timescale_inhibition_basis invalid: {parameters['inter_timescale_inhibition_basis']!r}"
+        )
+    if parameters["inter_timescale_inhibition_mode"] not in {
+        "fixed_kernel",
+        "learned_nonneg",
+    }:
+        raise ValueError(
+            f"inter_timescale_inhibition_mode invalid: {parameters['inter_timescale_inhibition_mode']!r}"
+        )
+    if inh_strength > 0.0:
+        if inh_radius <= 0.0:
+            raise ValueError(
+                f"inter_timescale_inhibition_radius must be > 0 when strength > 0, got {inh_radius!r}"
+            )
+        if parameters["model_type"] != "corticallyembedded":
+            raise ValueError(
+                "inter_timescale_inhibition is available only for model_type=corticallyembedded"
+            )
+        if (
+            parameters["inter_timescale_inhibition_basis"] == "timescale"
+            and parameters["spatial_tau_mode"] == "uniform"
+        ):
+            raise ValueError(
+                "inter_timescale_inhibition_basis='timescale' requires spatial_tau_mode != 'uniform' when strength > 0"
+            )
+    if (
+        parameters.get("warm_start_checkpoint") is not None
+        and bool(parameters.get("resume", False))
+    ):
+        raise ValueError(
+            "--warm_start_checkpoint cannot be combined with --resume 1"
         )
     if (
         parameters["recurrent_mode"] == "persistent_geodesic_directional"
