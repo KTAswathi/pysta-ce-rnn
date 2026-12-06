@@ -21,6 +21,7 @@ hypotheses the bare CLI defaults already enable.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -199,6 +200,86 @@ def _resolve_readout_locality(task, on, params):
     return {"readout_mode": params["mode"] if on else "global"}
 
 
+def _resolve_distance_regularisation(task, on, params):
+    if not on:
+        return {"dist_reg": 0.0}
+    values: dict[str, Any] = {}
+    strength = params.get("strength")
+    if strength is not None:
+        strength_val = float(strength)
+        if not math.isfinite(strength_val) or strength_val < 0.0:
+            raise HypothesisError(
+                f"distance_regularisation: strength must be finite and >= 0, got {strength!r}"
+            )
+        values["dist_reg"] = strength_val
+    if strength is not None and float(strength) == 0.0:
+        return values
+    power = params.get("power")
+    if power is not None:
+        power_val = float(power)
+        if not math.isfinite(power_val) or power_val <= 0.0:
+            raise HypothesisError(
+                f"distance_regularisation: power must be finite and > 0, got {power!r}"
+            )
+        if power_val != 1.0:
+            values["dist_reg_power"] = power_val
+    norm = params.get("norm")
+    if norm is not None and norm != "l1":
+        values["dist_reg_norm"] = str(norm)
+    return values
+
+
+def _resolve_spatial_tau_gradient(task, on, params):
+    if not on:
+        return {"spatial_tau_mode": "uniform"}
+    min_factor = float(params["min_factor"])
+    max_factor = float(params["max_factor"])
+    if not math.isfinite(min_factor) or min_factor <= 0.0:
+        raise HypothesisError(
+            f"spatial_tau_gradient: min_factor must be finite and > 0, got {params['min_factor']!r}"
+        )
+    if not math.isfinite(max_factor) or max_factor < min_factor:
+        raise HypothesisError(
+            f"spatial_tau_gradient: max_factor must be finite and >= min_factor ({min_factor}), got {params['max_factor']!r}"
+        )
+    values: dict[str, Any] = {"spatial_tau_mode": str(params["direction"])}
+    if min_factor != 0.6:
+        values["spatial_tau_min_factor"] = min_factor
+    if max_factor != 1.4:
+        values["spatial_tau_max_factor"] = max_factor
+    if params["spacing"] != "linear":
+        values["spatial_tau_spacing"] = str(params["spacing"])
+    if params["assignment"] != "rank":
+        values["spatial_tau_assignment"] = str(params["assignment"])
+    if params["noise_scaling"] != "inverse_tau":
+        values["spatial_tau_noise_scaling"] = str(params["noise_scaling"])
+    return values
+
+
+def _resolve_inter_timescale_inhibition(task, on, params):
+    if not on:
+        return {"inter_timescale_inhibition_strength": 0.0}
+    strength = float(params["strength"])
+    radius = float(params["radius"])
+    if not math.isfinite(strength) or strength < 0.0:
+        raise HypothesisError(
+            f"inter_timescale_inhibition: strength must be finite and >= 0, got {params['strength']!r}"
+        )
+    if not math.isfinite(radius) or (strength > 0.0 and radius <= 0.0):
+        raise HypothesisError(
+            f"inter_timescale_inhibition: radius must be finite and > 0 when strength > 0, got {params['radius']!r}"
+        )
+    if strength == 0.0:
+        return {"inter_timescale_inhibition_strength": 0.0}
+    return {
+        "inter_timescale_inhibition_strength": strength,
+        "inter_timescale_inhibition_radius": radius,
+        "inter_timescale_inhibition_direction": str(params["direction"]),
+        "inter_timescale_inhibition_basis": str(params["basis"]),
+        "inter_timescale_inhibition_mode": str(params["mode"]),
+    }
+
+
 # ---------------------------------------------------------------------------
 # the registry
 # ---------------------------------------------------------------------------
@@ -324,15 +405,17 @@ HYPOTHESES: tuple[Hypothesis, ...] = (
     Hypothesis(
         name="distance_regularisation",
         category="regularisation",
-        summary="Training penalty dist_reg * sum |W_rec| * D on the effective recurrent matrix",
-        implementation="pysta/agents.py LineEmbeddedRNN.calc_parameter_reg (dist_reg)",
-        parameters=(Parameter("strength", "penalty weight", default=1e-7),),
+        summary="Training penalty dist_reg * sum (|W_rec| or W_rec^2) * D^power on the effective recurrent matrix",
+        implementation="pysta/agents.py LineEmbeddedRNN.calc_parameter_reg (dist_reg, dist_reg_power, dist_reg_norm)",
+        parameters=(
+            Parameter("strength", "penalty weight", default=1e-7),
+            Parameter("power", "distance exponent p > 0", default=1.0),
+            Parameter("norm", "weight norm: l1 or l2", default="l1", choices=("l1", "l2")),
+        ),
         task_support=_both_tasks(),
         model_types=EMBEDDED_MODELS,
-        resolver=_simple(
-            enabled={}, disabled={"dist_reg": 0.0}, param_keys={"strength": "dist_reg"}
-        ),
-        cli_keys=("dist_reg",),
+        resolver=_resolve_distance_regularisation,
+        cli_keys=("dist_reg", "dist_reg_power", "dist_reg_norm"),
         default_state="on",
     ),
     # ---- recurrent parameterisation (mutually exclusive) ----------------
@@ -464,19 +547,28 @@ HYPOTHESES: tuple[Hypothesis, ...] = (
     Hypothesis(
         name="spatial_tau_gradient",
         category="dynamics",
-        summary="Fixed per-unit timescales 0.6*tau..1.4*tau ranked by Area-25 distance (forward) or reversed",
-        implementation="pysta/agents.py _initialise_spatial_tau_profile (spatial_tau_mode)",
+        summary="Fixed per-unit timescales along the Area-25 distance axis (forward: fast ventral to slow dorsal; reversed: mirror)",
+        implementation="pysta/agents.py _initialise_spatial_tau_profile (spatial_tau_mode, _min_factor, _max_factor, _spacing, _assignment, _noise_scaling)",
         parameters=(
             Parameter("direction", "forward (fast ventral) or reversed", default="forward",
                       choices=("forward", "reversed")),
+            Parameter("min_factor", "minimum tau_i / tau", default=0.6),
+            Parameter("max_factor", "maximum tau_i / tau", default=1.4),
+            Parameter("spacing", "linear or log spacing", default="linear", choices=("linear", "log")),
+            Parameter("assignment", "rank or distance assignment", default="rank", choices=("rank", "distance")),
+            Parameter("noise_scaling", "inverse_tau or sqrt_inverse_tau noise scaling", default="inverse_tau", choices=("inverse_tau", "sqrt_inverse_tau")),
         ),
         task_support=_both_tasks(),
         model_types=CORTICAL_MODELS,
-        resolver=_simple(
-            enabled={}, disabled={"spatial_tau_mode": "uniform"},
-            param_keys={"direction": "spatial_tau_mode"},
+        resolver=_resolve_spatial_tau_gradient,
+        cli_keys=(
+            "spatial_tau_mode",
+            "spatial_tau_min_factor",
+            "spatial_tau_max_factor",
+            "spatial_tau_spacing",
+            "spatial_tau_assignment",
+            "spatial_tau_noise_scaling",
         ),
-        cli_keys=("spatial_tau_mode",),
         default_state="off",
     ),
     Hypothesis(
@@ -556,6 +648,33 @@ HYPOTHESES: tuple[Hypothesis, ...] = (
             param_keys={"strength": "adaptation_strength", "tau": "adaptation_tau"},
         ),
         cli_keys=("adaptation_strength", "adaptation_tau"),
+        default_state="off",
+    ),
+    Hypothesis(
+        name="inter_timescale_inhibition",
+        category="dynamics",
+        summary="Local asymmetric subtractive inhibition (faster ventral units inhibit neighbouring slower dorsal units)",
+        implementation="pysta/agents.py _initialise_optional_mechanisms / step() (inter_timescale_inhibition_strength, K_inh, V_inh_raw)",
+        parameters=(
+            Parameter("strength", "inhibitory coupling strength", default=0.5),
+            Parameter("radius", "geodesic e-fold radius in normalized units", default=0.29),
+            Parameter("direction", "ventral_to_dorsal, dorsal_to_ventral, symmetric, or shuffled", default="ventral_to_dorsal",
+                      choices=("ventral_to_dorsal", "dorsal_to_ventral", "symmetric", "shuffled")),
+            Parameter("basis", "anchor_distance or timescale", default="anchor_distance",
+                      choices=("anchor_distance", "timescale")),
+            Parameter("mode", "fixed_kernel or learned_nonneg", default="fixed_kernel",
+                      choices=("fixed_kernel", "learned_nonneg")),
+        ),
+        task_support=_both_tasks(),
+        model_types=CORTICAL_MODELS,
+        resolver=_resolve_inter_timescale_inhibition,
+        cli_keys=(
+            "inter_timescale_inhibition_strength",
+            "inter_timescale_inhibition_radius",
+            "inter_timescale_inhibition_direction",
+            "inter_timescale_inhibition_basis",
+            "inter_timescale_inhibition_mode",
+        ),
         default_state="off",
     ),
     # ---- event-locked (reward-dwell) mechanisms -------------------------
