@@ -748,6 +748,11 @@ def main_train(kwargs):
     # create some filenames and directories
     managed_run = kwargs.get("run_name") is not None
     resume_managed = bool(kwargs.get("resume", False))
+    warm_start_checkpoint = kwargs.get("warm_start_checkpoint")
+    if warm_start_checkpoint is not None and resume_managed:
+        raise ValueError(
+            "--warm_start_checkpoint cannot be combined with --resume 1."
+        )
     run_dir = None
     run_document = None
     managed_resume_provenance_hash = None
@@ -816,6 +821,16 @@ def main_train(kwargs):
         os.makedirs(f"{dirname}", exist_ok = True)
         if task in pysta.tasks.ABCD_TASKS and not managed_run:
             _write_abcd_portable_kwargs(savename, kwargs)
+
+    if warm_start_checkpoint is not None:
+        warm_start_meta = run_manager.load_warm_start_checkpoint(
+            rnn, warm_start_checkpoint, device=device
+        )
+        print(
+            "Warm-started model weights from checkpoint:",
+            warm_start_checkpoint,
+            warm_start_meta,
+        )
 
     # instantiate optimizer and some variables to keep track of
     optim = torch.optim.Adam(rnn.parameters(), lr=kwargs["lrate"])

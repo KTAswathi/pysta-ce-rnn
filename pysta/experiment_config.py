@@ -79,6 +79,7 @@ TRAINING_KEYS = frozenset(
         "force_optimal",
         "evaluation_mode",
         "run_final_fmri_evaluation",
+        "warm_start_checkpoint",
     }
 )
 

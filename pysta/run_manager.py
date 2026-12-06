@@ -43,6 +43,7 @@ NON_CONFIG_ARGUMENTS = frozenset(
         "run_name",
         "run_root",
         "save_results",
+        "warm_start_checkpoint",
     }
 )
 
@@ -89,6 +90,16 @@ OPTIONAL_MECHANISM_ARGUMENTS = (
         ("divisive_normalization_radius",),
     ),
     ("adaptation_strength", 0.0, ("adaptation_tau",)),
+    (
+        "inter_timescale_inhibition_strength",
+        0.0,
+        (
+            "inter_timescale_inhibition_radius",
+            "inter_timescale_inhibition_direction",
+            "inter_timescale_inhibition_basis",
+            "inter_timescale_inhibition_mode",
+        ),
+    ),
     ("reward_state_reset_strength", 0.0, ("reward_state_reset_profile",)),
     (
         "reward_cyclic_transport_strength",
@@ -529,7 +540,21 @@ def derive_runtime_config(
     tau_per_unit = getattr(model, "tau_per_unit", None)
     if torch.is_tensor(tau_per_unit):
         tau_values = tau_per_unit.detach()
-        result["spatial_tau_profile"] = {
+        min_factor = float(getattr(model, "spatial_tau_min_factor", 0.6))
+        max_factor = float(getattr(model, "spatial_tau_max_factor", 1.4))
+        spacing = str(getattr(model, "spatial_tau_spacing", "linear"))
+        assignment = str(getattr(model, "spatial_tau_assignment", "rank"))
+        noise_scaling = str(
+            getattr(model, "spatial_tau_noise_scaling", "inverse_tau")
+        )
+        is_legacy_tau = (
+            min_factor == 0.6
+            and max_factor == 1.4
+            and spacing == "linear"
+            and assignment == "rank"
+            and noise_scaling == "inverse_tau"
+        )
+        profile = {
             "mode": str(model.spatial_tau_mode),
             "mapping": (
                 "stable rank of mean normalized geodesic distance to the full "
@@ -540,6 +565,26 @@ def derive_runtime_config(
             "arithmetic_mean": float(tau_values.mean().cpu()),
             "unit_count": int(tau_values.numel()),
             "values_sha256": sha256_tensor(tau_values),
+        }
+        if not is_legacy_tau:
+            profile.update(
+                {
+                    "min_factor": min_factor,
+                    "max_factor": max_factor,
+                    "spacing": spacing,
+                    "assignment": assignment,
+                    "noise_scaling": noise_scaling,
+                }
+            )
+        result["spatial_tau_profile"] = profile
+    if getattr(model, "inter_timescale_inhibition_enabled", False):
+        result["inter_timescale_inhibition"] = {
+            "strength": float(model.inter_timescale_inhibition_strength),
+            "radius": float(model.inter_timescale_inhibition_radius),
+            "direction": str(model.inter_timescale_inhibition_direction),
+            "basis": str(model.inter_timescale_inhibition_basis),
+            "mode": str(model.inter_timescale_inhibition_mode),
+            "kernel_sha256": sha256_tensor(model.K_inh),
         }
     if (
         getattr(model, "reward_cyclic_transport_enabled", False)
@@ -659,7 +704,24 @@ def build_model_summary(
             "W_reg": arguments.get("W_reg"),
             "ent_reg": arguments.get("ent_reg"),
             "dist_reg": arguments.get("dist_reg"),
+            **(
+                {
+                    "dist_reg_power": arguments.get("dist_reg_power", 1.0),
+                    "dist_reg_norm": arguments.get("dist_reg_norm", "l1"),
+                }
+                if float(arguments.get("dist_reg", 0.0) or 0.0) != 0.0
+                and (
+                    float(arguments.get("dist_reg_power", 1.0)) != 1.0
+                    or str(arguments.get("dist_reg_norm", "l1")) != "l1"
+                )
+                else {}
+            ),
         },
+        **(
+            {"warm_start": dict(derived["warm_start"])}
+            if "warm_start" in derived
+            else {}
+        ),
         "cortical_mechanism": {
             "recurrent_mode": arguments.get("recurrent_mode", "legacy"),
             "recurrent_kernel_floor": arguments.get(
@@ -760,11 +822,33 @@ def build_training_config(
         and arguments.get("recurrent_global_local_rms_ratio", 0.0) == 0.0
     ):
         arguments.pop("recurrent_global_local_rms_ratio", None)
+    # Omit H1 distance_regularisation companions at defaults or when dist_reg == 0.0.
+    if float(arguments.get("dist_reg", 1e-7)) == 0.0 or (
+        float(arguments.get("dist_reg_power", 1.0)) == 1.0
+        and str(arguments.get("dist_reg_norm", "l1")) == "l1"
+    ):
+        arguments.pop("dist_reg_power", None)
+        arguments.pop("dist_reg_norm", None)
     # The orthogonal tau-gradient control is absent from all historical
-    # configs. Omit its disabled default so constructing any established mode
-    # retains the exact previous managed scientific identity.
-    if arguments.get("spatial_tau_mode", "uniform") == "uniform":
+    # configs. Omit its disabled default (and legacy-default companions) so
+    # constructing any established mode retains its exact managed identity.
+    is_uniform_tau = arguments.get("spatial_tau_mode", "uniform") == "uniform"
+    is_legacy_tau_companions = (
+        float(arguments.get("spatial_tau_min_factor", 0.6)) == 0.6
+        and float(arguments.get("spatial_tau_max_factor", 1.4)) == 1.4
+        and str(arguments.get("spatial_tau_spacing", "linear")) == "linear"
+        and str(arguments.get("spatial_tau_assignment", "rank")) == "rank"
+        and str(arguments.get("spatial_tau_noise_scaling", "inverse_tau"))
+        == "inverse_tau"
+    )
+    if is_uniform_tau:
         arguments.pop("spatial_tau_mode", None)
+    if is_uniform_tau or is_legacy_tau_companions:
+        arguments.pop("spatial_tau_min_factor", None)
+        arguments.pop("spatial_tau_max_factor", None)
+        arguments.pop("spatial_tau_spacing", None)
+        arguments.pop("spatial_tau_assignment", None)
+        arguments.pop("spatial_tau_noise_scaling", None)
     # The two-port directional family adds two opt-in controls that are absent
     # from all historical configs.  Their disabled defaults are likewise
     # omitted so every established configuration keeps its exact identity.
@@ -801,10 +885,225 @@ def build_training_config(
         eval_env=eval_env,
         fmri_factorial_schedule=fmri_factorial_schedule,
     )
+    warm_start_checkpoint = kwargs.get("warm_start_checkpoint")
+    if warm_start_checkpoint is not None:
+        model_params = list(model.parameters())
+        device = model_params[0].device if model_params else torch.device("cpu")
+        _, warm_start_meta = prepare_warm_start_state_dict(
+            warm_start_checkpoint,
+            model=model,
+            device=device,
+        )
+        derived["warm_start"] = warm_start_meta
     return {
         "arguments": arguments,
         "derived": derived,
     }
+
+
+def _state_dict_sha256(state_dict: Mapping[str, torch.Tensor]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(state_dict):
+        value = state_dict[name]
+        digest.update(str(name).encode("utf8"))
+        digest.update(sha256_tensor(value).encode("ascii"))
+    return digest.hexdigest()
+
+
+def _load_warm_start_payload(
+    checkpoint_path: Path | str,
+    *,
+    map_location: torch.device | str = "cpu",
+) -> tuple[dict[str, torch.Tensor], str | None, int | None]:
+    path = Path(str(checkpoint_path)).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Warm-start checkpoint does not exist: {path}")
+    import pickle
+
+    try:
+        payload = torch.load(path, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError):
+        payload = torch.load(path, map_location=map_location, weights_only=False)
+
+    if isinstance(payload, torch.nn.Module):
+        raw_state = payload.state_dict()
+        source_config_hash = None
+        source_completed_updates = None
+    elif isinstance(payload, Mapping):
+        if isinstance(payload.get("model_state_dict"), Mapping):
+            raw_state = payload["model_state_dict"]
+        elif isinstance(payload.get("state_dict"), Mapping):
+            raw_state = payload["state_dict"]
+        elif payload and all(torch.is_tensor(value) for value in payload.values()):
+            raw_state = payload
+        else:
+            raise ValueError(
+                "Warm-start checkpoint contains neither model_state_dict/state_dict "
+                f"nor a raw tensor state dictionary: {path}"
+            )
+        source_config_hash = (
+            None
+            if payload.get("config_hash") is None
+            else str(payload["config_hash"])
+        )
+        source_completed_updates = (
+            None
+            if payload.get("completed_updates") is None
+            else int(payload["completed_updates"])
+        )
+    else:
+        raise TypeError(
+            f"Unsupported warm-start checkpoint payload type {type(payload).__name__}: {path}"
+        )
+
+    clean_state = {str(key): value for key, value in raw_state.items()}
+    return clean_state, source_config_hash, source_completed_updates
+
+
+def prepare_warm_start_state_dict(
+    checkpoint_path: Path | str,
+    *,
+    model: torch.nn.Module,
+    device: torch.device | str = "cpu",
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Validate warm-start compatibility and return a loadable state_dict + metadata."""
+
+    raw_state, source_config_hash, source_completed_updates = _load_warm_start_payload(
+        checkpoint_path, map_location=device
+    )
+    source_state_dict_sha256 = _state_dict_sha256(raw_state)
+
+    model_state = model.state_dict()
+    if "z0" in model_state:
+        if "z0" not in raw_state or tuple(raw_state["z0"].shape) != tuple(
+            model_state["z0"].shape
+        ):
+            raise ValueError(
+                f"Warm-start checkpoint Nrec mismatch on z0: expected "
+                f"{tuple(model_state['z0'].shape)}, got "
+                f"{tuple(raw_state['z0'].shape) if 'z0' in raw_state else 'missing'}"
+            )
+    if "Win" in model_state:
+        if "Win" not in raw_state or tuple(raw_state["Win"].shape) != tuple(
+            model_state["Win"].shape
+        ):
+            raise ValueError(
+                f"Warm-start checkpoint (Nrec, Nin) mismatch on Win: expected "
+                f"{tuple(model_state['Win'].shape)}, got "
+                f"{tuple(raw_state['Win'].shape) if 'Win' in raw_state else 'missing'}"
+            )
+    if "Wout" in model_state:
+        if "Wout" not in raw_state or tuple(raw_state["Wout"].shape) != tuple(
+            model_state["Wout"].shape
+        ):
+            raise ValueError(
+                f"Warm-start checkpoint Nout mismatch on Wout: expected "
+                f"{tuple(model_state['Wout'].shape)}, got "
+                f"{tuple(raw_state['Wout'].shape) if 'Wout' in raw_state else 'missing'}"
+            )
+
+    if ("tau_per_unit" in model_state) != ("tau_per_unit" in raw_state):
+        raise ValueError(
+            "Warm-start checkpoint/model mismatch for spatial_tau_gradient buffer tau_per_unit"
+        )
+    if "tau_per_unit" in model_state:
+        tau_ckpt = raw_state["tau_per_unit"].detach().cpu()
+        tau_new = model_state["tau_per_unit"].detach().cpu()
+        if tau_ckpt.shape != tau_new.shape or not torch.allclose(
+            tau_ckpt, tau_new, rtol=0.0, atol=1e-6
+        ):
+            raise ValueError(
+                "Warm-start checkpoint tau_per_unit does not match target model"
+            )
+
+    if ("K_inh" in model_state) != ("K_inh" in raw_state):
+        raise ValueError(
+            "Warm-start checkpoint/model mismatch for inter_timescale_inhibition buffer K_inh"
+        )
+    if "K_inh" in model_state:
+        k_ckpt = raw_state["K_inh"].detach().cpu()
+        k_new = model_state["K_inh"].detach().cpu()
+        if k_ckpt.shape != k_new.shape or not torch.allclose(
+            k_ckpt, k_new, rtol=0.0, atol=1e-6
+        ):
+            raise ValueError(
+                "Warm-start checkpoint K_inh does not match target model"
+            )
+    if ("V_inh_raw" in model_state) != ("V_inh_raw" in raw_state):
+        raise ValueError(
+            "Warm-start checkpoint/model mismatch for inter_timescale_inhibition parameter V_inh_raw"
+        )
+
+    missing = sorted(set(model_state) - set(raw_state))
+    unexpected = sorted(set(raw_state) - set(model_state))
+    if missing or unexpected:
+        raise ValueError(
+            f"Warm-start checkpoint state_dict keys do not match target model: "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+
+    for key, target_tensor in model_state.items():
+        if tuple(raw_state[key].shape) != tuple(target_tensor.shape):
+            raise ValueError(
+                f"Warm-start checkpoint shape mismatch for {key!r}: "
+                f"expected {tuple(target_tensor.shape)}, got {tuple(raw_state[key].shape)}"
+            )
+
+    if "mask_input" in model_state:
+        if not torch.equal(
+            raw_state["mask_input"].detach().cpu(),
+            model_state["mask_input"].detach().cpu(),
+        ):
+            raise ValueError(
+                "Warm-start checkpoint mask_input does not match target model"
+            )
+    if "readout_unit_mask" in model_state:
+        if not torch.equal(
+            raw_state["readout_unit_mask"].detach().cpu(),
+            model_state["readout_unit_mask"].detach().cpu(),
+        ):
+            raise ValueError(
+                "Warm-start checkpoint readout_unit_mask does not match target model"
+            )
+    if "distance_matrix" in model_state:
+        d_new = model_state["distance_matrix"].detach().cpu()
+        d_ckpt = raw_state["distance_matrix"].detach().cpu()
+        if not torch.isfinite(d_ckpt).all() or float((d_new - d_ckpt).abs().max().item()) >= 1e-6:
+            raise ValueError(
+                "Warm-start checkpoint distance_matrix differs by >= 1e-6 from target model"
+            )
+
+    loadable_state = {
+        key: value.detach().clone().to(device) for key, value in raw_state.items()
+    }
+    if "distance_matrix" in model_state:
+        # Preserve the newly constructed model.distance_matrix across thread-count differences.
+        loadable_state["distance_matrix"] = model.distance_matrix.detach().clone()
+
+    if not all(torch.isfinite(value).all().item() for value in loadable_state.values()):
+        raise ValueError("Warm-start checkpoint contains non-finite values")
+
+    metadata = {
+        "source_config_hash": source_config_hash,
+        "source_completed_updates": source_completed_updates,
+        "source_state_dict_sha256": source_state_dict_sha256,
+    }
+    return loadable_state, metadata
+
+
+def load_warm_start_checkpoint(
+    model: torch.nn.Module,
+    checkpoint_path: Path | str,
+    *,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Validate and load a warm-start checkpoint onto ``model`` with ``strict=True``."""
+
+    loadable_state, metadata = prepare_warm_start_state_dict(
+        checkpoint_path, model=model, device=device
+    )
+    model.load_state_dict(loadable_state, strict=True)
+    return metadata
 
 
 def _atomic_json_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1265,6 +1564,20 @@ def prepare_run_directory(
             ),
         },
     }
+    warm_start_path = (
+        launch_controls.get("warm_start_checkpoint") if launch_controls else None
+    )
+    if warm_start_path is not None:
+        resolved_ws = Path(str(warm_start_path)).expanduser().resolve()
+        warm_start_info: dict[str, Any] = {
+            "path": str(warm_start_path),
+            "resolved_path": str(resolved_ws),
+        }
+        derived_ws = training_config.get("derived", {}).get("warm_start")
+        if isinstance(derived_ws, Mapping):
+            warm_start_info.update(dict(derived_ws))
+        document["warm_start"] = warm_start_info
+        document["summary"]["warm_start"] = dict(warm_start_info)
     _atomic_json_write(config_path, document)
     return run_dir, document
 
